@@ -17,8 +17,8 @@ from gewu_agent_runtime.builtins.skills import (
     prepare_skill_turn,
     record_skill_invocation,
 )
-from gewu_agent_runtime.compaction import CompactionService, FullCompactResult
-from gewu_agent_runtime.context import ConversationContextBuilder
+from gewu_agent_runtime.compaction import CompactionPolicy, CompactionService, FullCompactResult
+from gewu_agent_runtime.context import ConversationContextBuilder, MicroCompactPolicy
 from gewu_agent_runtime.context_tokens import ContextTokenEstimator
 from gewu_agent_runtime.domain import (
     AgentRun,
@@ -90,6 +90,23 @@ class TurnContext:
         self._skill_registry: SkillRegistry | None = None
         self._ask_preparation: SkillTurnPreparation | None = None
         self._ask_scene_asset_key: str | None = None
+
+    def _effective_micro_compact_policy(self) -> MicroCompactPolicy | None:
+        bindings = self._bindings
+        if bindings.micro_compact_policy is not None:
+            return bindings.micro_compact_policy
+        if bindings.compaction_policy is not None:
+            return bindings.compaction_policy.micro_compact
+        return None
+
+    def _effective_compaction_policy(self) -> CompactionPolicy | None:
+        policy = self._bindings.compaction_policy
+        if policy is None:
+            return None
+        micro = self._effective_micro_compact_policy()
+        if micro is not None and policy.micro_compact != micro:
+            return policy.model_copy(update={"micro_compact": micro})
+        return policy
 
     @property
     def active_scene_asset_key(self) -> str:
@@ -332,9 +349,11 @@ class TurnContext:
             else FileStateCache()
         )
         compact_result: FullCompactResult | None = None
+        compaction_policy = self._effective_compaction_policy()
         if (
             append_input
-            and bindings.compaction_policy is not None
+            and compaction_policy is not None
+            and compaction_policy.enabled
             and (
                 bindings.compaction_model is not None
                 or bindings.compaction_model_provider is not None
@@ -355,7 +374,7 @@ class TurnContext:
                 system_prompt=bindings.prompt.full,
                 current_input_message=self.current_input_message,
                 tools=self.registry.all(),
-                policy=bindings.compaction_policy,
+                policy=compaction_policy,
                 model=compaction_model,
                 file_state_cache=self.file_state_cache,
                 skill_state=self.skill_payload,
@@ -482,6 +501,7 @@ class TurnContext:
             current_input_message=self.current_input_message if preserve_current_input else None,
             include_required_skill=bindings.required_skill is not None,
             active_scene_context_id=scene_context_id,
+            micro_compact_policy=self._effective_micro_compact_policy(),
         )
 
     async def maintain(
@@ -495,7 +515,7 @@ class TurnContext:
         append_input = self._append_input
         preserve_current_input = self._first_model_request and append_input
         self._first_model_request = False
-        policy = bindings.compaction_policy
+        policy = self._effective_compaction_policy()
         if (
             policy is None
             or not policy.enabled

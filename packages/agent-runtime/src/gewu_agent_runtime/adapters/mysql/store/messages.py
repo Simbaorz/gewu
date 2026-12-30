@@ -22,6 +22,7 @@ from gewu_agent_runtime.domain import (
     AgentRunStatus,
     ConversationMessage,
     NewConversationMessage,
+    RunTimingSummary,
 )
 from gewu_agent_runtime.persistence.errors import EntityNotFoundError, MessageWriteConflictError
 from gewu_agent_runtime.persistence.protected import stored_message
@@ -84,6 +85,7 @@ class SqlAlchemyMessageStoreMixin(SqlAlchemyStoreBase):
         finish_status: AgentRunStatus | None = None,
         error_code: str = "",
         error_message: str = "",
+        timing_summary: RunTimingSummary | None = None,
     ) -> tuple[ConversationMessage, ...] | None:
         if finish_status is not None and finish_status not in {
             AgentRunStatus.COMPLETED,
@@ -137,6 +139,9 @@ class SqlAlchemyMessageStoreMixin(SqlAlchemyStoreBase):
                         run.error_code = error_code
                         run.error_message = error_message
                         run.finished_at = now
+                        if timing_summary is not None:
+                            run.duration_ms = timing_summary.duration_ms
+                            run.timing_summary = timing_summary.model_dump(mode="json")
                         run.updated_at = now
             except IntegrityError as exc:
                 if is_message_id_conflict(exc):

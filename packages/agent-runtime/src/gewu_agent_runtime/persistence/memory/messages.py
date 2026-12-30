@@ -8,6 +8,7 @@ from gewu_agent_runtime.domain import (
     AgentRunStatus,
     ConversationMessage,
     NewConversationMessage,
+    RunTimingSummary,
 )
 from gewu_agent_runtime.persistence.errors import MessageWriteConflictError
 from gewu_agent_runtime.persistence.memory.base import InMemoryStoreBase
@@ -58,6 +59,7 @@ class InMemoryMessageStoreMixin(InMemoryStoreBase):
         finish_status: AgentRunStatus | None = None,
         error_code: str = "",
         error_message: str = "",
+        timing_summary: RunTimingSummary | None = None,
     ) -> tuple[ConversationMessage, ...] | None:
         if finish_status is not None and finish_status not in {
             AgentRunStatus.COMPLETED,
@@ -98,15 +100,17 @@ class InMemoryMessageStoreMixin(InMemoryStoreBase):
             }
             if finish_status is not None:
                 conversation_changes["active_run_id"] = None
-                self._runs[run_id] = run.model_copy(
-                    update={
-                        "status": finish_status,
-                        "error_code": error_code,
-                        "error_message": error_message,
-                        "finished_at": now,
-                        "updated_at": now,
-                    }
-                )
+                run_updates: dict[str, object] = {
+                    "status": finish_status,
+                    "error_code": error_code,
+                    "error_message": error_message,
+                    "finished_at": now,
+                    "updated_at": now,
+                }
+                if timing_summary is not None:
+                    run_updates["duration_ms"] = timing_summary.duration_ms
+                    run_updates["timing_summary"] = timing_summary
+                self._runs[run_id] = run.model_copy(update=run_updates)
             self._conversations[run.conversation_id] = conversation.model_copy(
                 update=conversation_changes
             )

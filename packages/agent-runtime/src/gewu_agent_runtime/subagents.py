@@ -25,12 +25,14 @@ from gewu_agent_runtime.engine import (
     AssistantFinal,
     ExecutionError,
     ExecutionRequest,
+    RunTimingRecorder,
 )
 from gewu_agent_runtime.llm import ChatModel, Message, MessageRole, ModelRequestContext
 from gewu_agent_runtime.persistence import ConcurrentWriteError, RuntimeStore
 from gewu_agent_runtime.runtime.event_writer import RuntimeEventWriter
 from gewu_agent_runtime.tools import ToolContext, ToolExecutor, ToolSet
 from gewu_core.concurrency import finish_before_cancelling
+from gewu_core.time import utc_now
 
 
 class SubAgentBindings(BaseModel):
@@ -91,6 +93,7 @@ class SubAgentExecutor:
         outcome: SubAgentResult | None = None
         error_code = "subagent_cancelled"
         writer = RuntimeEventWriter(self._store, None)
+        timing = RunTimingRecorder()
 
         async def publish(
             phase: Literal["started", "message", "finished"],
@@ -119,6 +122,7 @@ class SubAgentExecutor:
         async def start() -> None:
             nonlocal child_run
             child_run = await self._store.create_subagent_run(conversation, proposed)
+            timing.set_started_at(child_run.started_at)
             if (
                 await self._store.append_messages_for_run(
                     child_run.run_id,
@@ -141,11 +145,15 @@ class SubAgentExecutor:
             assert child_run is not None
             await publish("started", child_run)
             async with AsyncExitStack() as stack:  # noqa
-                manager = prepare(child_run)
-                bindings = await manager.__aenter__()
-                stack.push_async_exit(
-                    lambda *error: finish_before_cancelling(manager.__aexit__(*error))
-                )
+                prepare_start = timing.now()
+                try:
+                    manager = prepare(child_run)
+                    bindings = await manager.__aenter__()
+                    stack.push_async_exit(
+                        lambda *error: finish_before_cancelling(manager.__aexit__(*error))
+                    )
+                finally:
+                    timing.add_prepare_ms(timing.elapsed_ms(prepare_start))
                 if bindings.model_request_context is not None:
                     request_context = bindings.model_request_context
                     stack.push_async_callback(
@@ -197,6 +205,7 @@ class SubAgentExecutor:
                     tool_executor=ToolExecutor(bindings.tools, bindings.context),
                     model_request_context=bindings.model_request_context,
                     context_hard_limit_percent=bindings.context_hard_limit_percent,
+                    timing_recorder=timing,
                 )
                 request = ExecutionRequest(
                     messages=bindings.messages,
@@ -262,12 +271,14 @@ class SubAgentExecutor:
                                 else AgentRunStatus.FAILED
                             )
                         )
+                        child_timing = timing.snapshot(finished_at=utc_now())
                         try:
                             settled = await self._store.transition_run(
                                 child_run.run_id,
                                 expected=[AgentRunStatus.RUNNING],
                                 status=status,
                                 error_code=error_code,
+                                timing_summary=child_timing,
                             )
                         except ConcurrentWriteError:
                             # A parent recovery may already have fenced this child.
@@ -278,6 +289,15 @@ class SubAgentExecutor:
                                 or stored.error_code != "parent_run_ended"
                             ):
                                 raise
+                            if stored.timing_summary is None:
+                                with suppress(ConcurrentWriteError):
+                                    stored = await self._store.transition_run(
+                                        child_run.run_id,
+                                        expected=[AgentRunStatus.CANCELLED],
+                                        status=AgentRunStatus.CANCELLED,
+                                        error_code=stored.error_code,
+                                        timing_summary=child_timing,
+                                    )
                             settled = stored
 
             await finish_before_cancelling(settle())

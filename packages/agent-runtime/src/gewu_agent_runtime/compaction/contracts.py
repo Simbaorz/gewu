@@ -13,7 +13,10 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from gewu_agent_runtime.context import CLEARED_TOOL_RESULT_PAYLOAD
+from gewu_agent_runtime.context import (
+    CLEARED_TOOL_RESULT_PAYLOAD,
+    MicroCompactPolicy,
+)
 from gewu_agent_runtime.context_tokens import DEFAULT_CONTEXT_HARD_LIMIT_PERCENT
 from gewu_agent_runtime.domain import (
     ConversationCompaction,
@@ -60,7 +63,24 @@ SUMMARY_PATTERN = re.compile(
 )
 SUMMARY_CONTENT_LIMIT = 12_000
 SUMMARY_SUCCESS_TOOL_RESULT_LIMIT = 4_000
+DEFAULT_SUMMARY_MAX_CHARS = 2_000
 MEMORY_COMPACTION_STARTED_CONTENT = "会话记忆压缩中..."
+
+
+def summary_system_prompt(max_chars: int = DEFAULT_SUMMARY_MAX_CHARS) -> str:
+    """Build the compaction system prompt with an explicit summary length cap."""
+
+    return (
+        f"{SUMMARY_SYSTEM_PROMPT}\n\n"
+        f"Keep the entire <Summary> body strictly within {max_chars} characters "
+        f"(if writing in Chinese, strictly within {max_chars} Chinese characters). "
+        "Be highly condensed: merge repetitive entries, omit empty sections instead of "
+        "padding, and never reproduce raw tool outputs or exhaustive item-by-item lists. "
+        "When updating a previous summary, actively prune resolved historical details "
+        f"so the cumulative summary never exceeds {max_chars} characters."
+    )
+
+
 MEMORY_COMPACTION_COMPLETED_CONTENT = "会话记忆压缩完毕"
 FULL_COMPACT_CAPACITY_MESSAGE = "Conversation compaction exceeded its online maintenance capacity."
 MESSAGE_OVERHEAD_TOKENS = 4
@@ -197,6 +217,8 @@ class CompactionPolicy(BaseModel):
     max_history_messages: int = Field(default=20_000, ge=1)
     max_history_pages: int = Field(default=100, ge=1)
     wall_time_seconds: float = Field(default=180.0, gt=0)
+    summary_max_chars: int = Field(default=DEFAULT_SUMMARY_MAX_CHARS, ge=200, le=20_000)
+    micro_compact: MicroCompactPolicy | None = None
 
 
 class ScriptedCompactionModel:
@@ -341,7 +363,12 @@ class LiveToolResults(BaseModel):
                 projection.results[message.tool_call_id] = result
         return projection
 
-    def apply(self, messages: Sequence[ConversationMessage]) -> tuple[ConversationMessage, ...]:
+    def apply(
+        self,
+        messages: Sequence[ConversationMessage],
+        *,
+        mutate: bool = True,
+    ) -> tuple[ConversationMessage, ...]:
         projected = []
         for message in messages:
             if message.kind is not MessageKind.TOOL_RESULT:
@@ -349,13 +376,13 @@ class LiveToolResults(BaseModel):
                 continue
             call_id = str(message.payload.get("tool_call_id") or "")
             result = message.payload.get("result")
-            if (
-                call_id in self.results
-                and isinstance(result, dict)
-                and result.get("cleared") is True
-            ):
-                self.cleared.add(call_id)
-                self.results.pop(call_id, None)
+            already_cleared = isinstance(result, dict) and result.get("cleared") is True
+            if already_cleared:
+                if mutate and call_id in self.results:
+                    self.cleared.add(call_id)
+                    self.results.pop(call_id, None)
+                projected.append(message)
+                continue
             replacement = (
                 CLEARED_TOOL_RESULT_PAYLOAD
                 if call_id in self.cleared

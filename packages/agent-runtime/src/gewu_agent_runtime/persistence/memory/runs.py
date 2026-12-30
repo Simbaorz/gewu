@@ -6,7 +6,7 @@ import copy
 from collections.abc import Sequence
 from typing import Any
 
-from gewu_agent_runtime.domain import AgentRun, AgentRunStatus, Conversation
+from gewu_agent_runtime.domain import AgentRun, AgentRunStatus, Conversation, RunTimingSummary
 from gewu_agent_runtime.persistence.errors import (
     ConcurrentWriteError,
     EntityNotFoundError,
@@ -164,6 +164,7 @@ class InMemoryRunStoreMixin(InMemoryStoreBase):
         error_message: str = "",
         expected_active_run_id: str | None = None,
         model_snapshot: dict[str, Any] | None = None,
+        timing_summary: RunTimingSummary | None = None,
     ) -> AgentRun:
         async with self._lock:
             current = self._runs.get(run_id)
@@ -174,6 +175,13 @@ class InMemoryRunStoreMixin(InMemoryStoreBase):
                     f"Run is {current.status.value}; expected one of "
                     f"{', '.join(item.value for item in expected)}."
                 )
+            is_cancelled_timing_backfill = (
+                current.status is AgentRunStatus.CANCELLED and status is AgentRunStatus.CANCELLED
+            )
+            if is_cancelled_timing_backfill and (
+                timing_summary is None or current.timing_summary is not None
+            ):
+                raise ConcurrentWriteError("Run status changed.")
             conversation = self._require_conversation(current.conversation_id)
             conversation_changes: dict[str, object] = {}
             if status is AgentRunStatus.RUNNING:
@@ -185,6 +193,48 @@ class InMemoryRunStoreMixin(InMemoryStoreBase):
                     raise ConcurrentWriteError("Run ownership was lost before transition.")
                 conversation_changes["active_run_id"] = None
             now = utc_now()
+            if is_cancelled_timing_backfill:
+                assert timing_summary is not None
+                effective_finished_at = current.finished_at or now
+                finalized = timing_summary.with_wall_ms(
+                    started_at=current.started_at,
+                    finished_at=effective_finished_at,
+                )
+                updated = current.model_copy(
+                    update={
+                        "finished_at": effective_finished_at,
+                        "duration_ms": finalized.duration_ms,
+                        "timing_summary": finalized,
+                        "updated_at": now,
+                    }
+                )
+                self._runs[run_id] = updated
+                return updated.model_copy(deep=True)
+            is_terminal = status in {
+                AgentRunStatus.COMPLETED,
+                AgentRunStatus.FAILED,
+                AgentRunStatus.CANCELLED,
+            }
+            next_duration_ms = current.duration_ms
+            next_timing = current.timing_summary
+            if timing_summary is not None:
+                next_duration_ms = timing_summary.duration_ms
+                next_timing = timing_summary
+            elif (
+                current.status is AgentRunStatus.WAITING_INPUT and status is AgentRunStatus.RUNNING
+            ):
+                next_duration_ms = None
+                next_timing = None
+            elif (
+                current.status is AgentRunStatus.WAITING_INPUT
+                and is_terminal
+                and current.timing_summary is not None
+            ):
+                next_timing = current.timing_summary.with_wall_ms(
+                    started_at=current.started_at,
+                    finished_at=now,
+                )
+                next_duration_ms = next_timing.duration_ms
             updated = current.model_copy(
                 update={
                     "status": status,
@@ -197,16 +247,9 @@ class InMemoryRunStoreMixin(InMemoryStoreBase):
                     "error_message": error_message,
                     "started_at": current.started_at
                     or (now if status is AgentRunStatus.RUNNING else None),
-                    "finished_at": (
-                        now
-                        if status
-                        in {
-                            AgentRunStatus.COMPLETED,
-                            AgentRunStatus.FAILED,
-                            AgentRunStatus.CANCELLED,
-                        }
-                        else None
-                    ),
+                    "finished_at": now if is_terminal else None,
+                    "duration_ms": next_duration_ms,
+                    "timing_summary": next_timing,
                     "updated_at": now,
                 }
             )

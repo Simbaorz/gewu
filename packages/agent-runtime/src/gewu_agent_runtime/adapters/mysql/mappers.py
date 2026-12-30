@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
-from typing import overload
+from typing import Any, overload
 
+from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError
 
 from gewu_agent_runtime.adapters.mysql.schema import (
@@ -25,12 +27,38 @@ from gewu_agent_runtime.domain import (
     ConversationState,
     ConversationStatus,
     MessageKind,
+    RunTimingSummary,
     StoredAttachment,
 )
 from gewu_agent_runtime.identity import PrincipalRef, PrincipalType
 from gewu_agent_runtime.llm import MessageRole
 from gewu_agent_runtime.persistence.errors import IdempotencyConflictError
 from gewu_agent_runtime.persistence.protected import ProtectedPayloadCipher, hydrated_message
+
+logger = logging.getLogger(__name__)
+
+
+def parse_duration_ms(run_id: str, raw: int | None) -> int | None:
+    """Validate persisted run duration_ms, degrading safely if negative."""
+
+    if raw is None:
+        return None
+    if raw < 0:
+        logger.warning("Ignoring negative duration_ms=%s for run_id=%s", raw, run_id)
+        return None
+    return raw
+
+
+def parse_timing_summary(run_id: str, raw: Any) -> RunTimingSummary | None:
+    """Validate persisted run timing JSON, degrading safely if malformed."""
+
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return RunTimingSummary.model_validate(raw)
+    except ValidationError:
+        logger.warning("Ignoring malformed timing_summary JSON for run_id=%s", run_id)
+        return None
 
 
 def is_message_id_conflict(error: IntegrityError) -> bool:
@@ -211,6 +239,12 @@ def run_row(value: AgentRun) -> AgentRunRow:
         error_message=value.error_message,
         started_at=utc(value.started_at),  # noqa
         finished_at=utc(value.finished_at),  # noqa
+        duration_ms=value.duration_ms,
+        timing_summary=(
+            value.timing_summary.model_dump(mode="json")
+            if value.timing_summary is not None
+            else None
+        ),
         created_at=utc(value.created_at),
         updated_at=utc(value.updated_at),
     )
@@ -236,6 +270,8 @@ def run_from_row(value: AgentRunRow) -> AgentRun:
         error_message=value.error_message,
         started_at=utc(value.started_at),
         finished_at=utc(value.finished_at),
+        duration_ms=parse_duration_ms(value.id, value.duration_ms),
+        timing_summary=parse_timing_summary(value.id, value.timing_summary),
         created_at=utc(value.created_at),  # noqa
         updated_at=utc(value.updated_at),  # noqa
     )

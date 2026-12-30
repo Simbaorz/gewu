@@ -230,3 +230,5 @@ class AgentRunRow(AgentRuntimeBase):
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    duration_ms: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    timing_summary: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)

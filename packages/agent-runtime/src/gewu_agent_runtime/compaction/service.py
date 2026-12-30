@@ -43,7 +43,7 @@ from gewu_agent_runtime.compaction.summarizer import (
     summarize_persisted_range,
     turn_groups,
 )
-from gewu_agent_runtime.context import ConversationContextBuilder
+from gewu_agent_runtime.context import ConversationContextBuilder, MicroCompactPolicy
 from gewu_agent_runtime.context_tokens import ContextTokenEstimator
 from gewu_agent_runtime.domain import (
     ConversationCompaction,
@@ -335,8 +335,13 @@ class CompactionService:
                 reached_boundary = True
                 break
             relevant = [value for value in page if value.sequence > boundary.through_sequence]
+            keep_recent = (
+                policy.micro_compact.keep_recent_tool_results
+                if policy.micro_compact is not None
+                else self._context.keep_recent_tool_results
+            )
             remaining_results = max(
-                self._context.keep_recent_tool_results - newer_compactable_results,
+                keep_recent - newer_compactable_results,
                 0,
             )
             page_projection = await budget.run(
@@ -348,6 +353,7 @@ class CompactionService:
                     skip_input_run_id,
                     estimator,
                     live_results,
+                    policy.micro_compact,
                 )
             )
             newer_compactable_results += page_projection.compactable_result_count
@@ -460,6 +466,7 @@ class CompactionService:
                 budget=budget,
                 estimator=estimator,
                 live_results=live_results,
+                micro_compact_policy=policy.micro_compact,
             )
         else:
             summary = await summarize_cumulative(
@@ -469,6 +476,7 @@ class CompactionService:
                 budget=budget,
                 estimator=estimator,
                 live_results=live_results,
+                summary_max_chars=policy.summary_max_chars,
             )
         post = await budget.run(
             lambda: run_cpu_task(
@@ -496,6 +504,8 @@ class CompactionService:
                 budget=budget,
                 estimator=estimator,
                 live_results=live_results,
+                summary_max_chars=policy.summary_max_chars,
+                micro_compact_policy=policy.micro_compact,
             )
             keep_index = next_keep
             retained = scan.projected[keep_index:]
@@ -526,6 +536,7 @@ class CompactionService:
                 budget=budget,
                 estimator=estimator,
                 live_results=live_results,
+                summary_max_chars=policy.summary_max_chars,
             )
             post = await budget.run(
                 lambda: run_cpu_task(
@@ -684,13 +695,25 @@ class CompactionService:
         current_run_id: str,
         estimator: TokenEstimator,
         live_results: LiveToolResults,
+        micro_compact_policy: MicroCompactPolicy | None = None,
     ) -> PageProjection:
-        compacted = live_results.apply(
-            self._context.compact_history_messages(
+        if micro_compact_policy is not None:
+            compacted_messages = self._context.compact_history_messages(
+                messages,
+                keep_recent_tool_results=keep_recent_tool_results,
+                micro_compact_policy=micro_compact_policy,
+            )
+            compactable_count = self._context.compactable_tool_result_count(
+                messages,
+                micro_compact_policy=micro_compact_policy,
+            )
+        else:
+            compacted_messages = self._context.compact_history_messages(
                 messages,
                 keep_recent_tool_results=keep_recent_tool_results,
             )
-        )
+            compactable_count = self._context.compactable_tool_result_count(messages)
+        compacted = live_results.apply(compacted_messages)
         raw_tokens = 0
         for message in compacted:
             if message.kind is MessageKind.INPUT and message.run_id == current_run_id:
@@ -700,7 +723,7 @@ class CompactionService:
                 raw_tokens += estimator.estimate_message_raw(model_message)
         return PageProjection(
             compacted=compacted,
-            compactable_result_count=self._context.compactable_tool_result_count(messages),
+            compactable_result_count=compactable_count,
             contains_current_input=any(
                 message.kind is MessageKind.INPUT and message.run_id == current_run_id
                 for message in compacted

@@ -17,6 +17,7 @@ from gewu_agent_runtime.domain import (
     ConversationState,
     ConversationStatus,
     NewConversationMessage,
+    RunTimingSummary,
     StoredAttachment,
 )
 from gewu_agent_runtime.identity import PrincipalRef
@@ -118,6 +119,7 @@ class RuntimeStore(Protocol):
         finish_status: AgentRunStatus | None = None,
         error_code: str = "",
         error_message: str = "",
+        timing_summary: RunTimingSummary | None = None,
     ) -> tuple[ConversationMessage, ...] | None:
         """Append and optionally finish only while ``run_id`` owns its conversation."""
 
@@ -175,6 +177,9 @@ class RuntimeStore(Protocol):
     async def get_run(self, run_id: str) -> AgentRun | None:
         """Load one run."""
 
+    async def get_runs(self, run_ids: Sequence[str]) -> dict[str, AgentRun]:
+        """Batch-load runs by ID."""
+
     async def get_latest_run(self, conversation_id: str) -> AgentRun | None:
         """Load the newest run for one conversation."""
 
@@ -188,6 +193,7 @@ class RuntimeStore(Protocol):
         error_message: str = "",
         expected_active_run_id: str | None = None,
         model_snapshot: dict[str, Any] | None = None,
+        timing_summary: RunTimingSummary | None = None,
     ) -> AgentRun:
         """Compare-and-set a run lifecycle transition and its ownership marker."""
 
@@ -252,6 +258,7 @@ class RuntimeStore(Protocol):
         *,
         state: ConversationState,
         message: NewConversationMessage,
+        timing_summary: RunTimingSummary | None = None,
     ) -> AgentRun | None:
         """Atomically append one Ask, save its state, and suspend the active Run."""
 

@@ -18,8 +18,9 @@ from gewu_agent_runtime.compaction import (
     CompactionModel,
     CompactionModelProvider,
     CompactionPolicy,
+    MicroCompactPolicy,
 )
-from gewu_agent_runtime.domain import AgentRun, SubagentEvent
+from gewu_agent_runtime.domain import AgentRun, RunTimingSummary, SubagentEvent
 from gewu_agent_runtime.engine import AgentEvent, FullCompactProgress
 from gewu_agent_runtime.identity import PrincipalRef
 from gewu_agent_runtime.invocation import InvocationTarget
@@ -137,6 +138,7 @@ class TurnBindings(BaseModel):
     max_visible_skills: int = Field(default=256, ge=1)
     max_skill_listing_bytes: int = Field(default=256 * 1024, ge=1)
     max_iterations: int = Field(default=20, ge=1)
+    micro_compact_policy: MicroCompactPolicy | None = None
     compaction_policy: CompactionPolicy | None = None
     compaction_model: SkipValidation[CompactionModel | None] = None
     compaction_model_provider: SkipValidation[CompactionModelProvider | None] = None
@@ -211,6 +213,7 @@ class TurnSession:
         self.replayed = replayed
         self._stream_factory = stream_factory
         self._consumed = False
+        self._timing_summary: RunTimingSummary | None = run.timing_summary if replayed else None
 
     @property
     def run_id(self) -> str:
@@ -219,6 +222,17 @@ class TurnSession:
     @property
     def conversation_id(self) -> str:
         return self.run.conversation_id
+
+    @property
+    def timing_summary(self) -> RunTimingSummary | None:
+        return self._timing_summary
+
+    def record_run(self, run: AgentRun) -> None:
+        self.run = run
+
+    def record_timing_summary(self, summary: RunTimingSummary | None) -> None:
+        if summary is not None:
+            self._timing_summary = summary
 
     async def stream(self) -> AsyncGenerator[RuntimeEvent, None]:
         """Stream this session exactly once."""

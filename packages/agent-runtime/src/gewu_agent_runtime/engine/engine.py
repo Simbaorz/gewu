@@ -23,6 +23,7 @@ from gewu_agent_runtime.engine.events import (
     ToolResultEvent,
     ToolUse,
 )
+from gewu_agent_runtime.engine.timing import RunTimingRecorder
 from gewu_agent_runtime.llm import (
     ChatModel,
     ChatModelProvider,
@@ -68,6 +69,7 @@ class AgentEngine:
         model_request_context: ModelRequestContext | None = None,
         context_maintenance: ContextMaintenance | None = None,
         context_hard_limit_percent: int = DEFAULT_CONTEXT_HARD_LIMIT_PERCENT,
+        timing_recorder: RunTimingRecorder | None = None,
     ) -> None:
         """Initialize one turn-bound engine."""
 
@@ -82,6 +84,7 @@ class AgentEngine:
         self._model_request_context = model_request_context
         self._context_maintenance = context_maintenance
         self._context_hard_limit_percent = context_hard_limit_percent
+        self._timing = timing_recorder
 
     async def execute(
         self, request: ExecutionRequest
@@ -132,11 +135,22 @@ class AgentEngine:
                 )
                 if self._context_maintenance is not None:
                     original_messages = prepared.messages
-                    async with aclosing(
-                        self._context_maintenance(messages, prepared, model, estimated_tokens)
-                    ) as maintenance:
-                        async for progress in maintenance:
-                            yield progress
+                    compaction_start = self._timing.now() if self._timing is not None else 0.0
+                    compaction_triggered = False
+                    try:
+                        async with aclosing(
+                            self._context_maintenance(messages, prepared, model, estimated_tokens)
+                        ) as maintenance:
+                            async for progress in maintenance:
+                                compaction_triggered = True
+                                yield progress
+                    finally:
+                        if self._timing is not None and (
+                            compaction_triggered or prepared.messages is not original_messages
+                        ):
+                            self._timing.add_compaction_ms(
+                                self._timing.elapsed_ms(compaction_start)
+                            )
                     if prepared.messages is not original_messages:
                         estimated_tokens = await ContextTokenEstimator(model_name).estimate_async(
                             prepared.messages, request.tools
@@ -149,26 +163,35 @@ class AgentEngine:
                     )
                     return
                 await self._trace_request(model, prepared.messages, request.tools)
-                async for chunk in model.stream_chat(prepared.messages, request.tools):
-                    input_tokens = chunk.usage.get("input_tokens", 0)
-                    if input_tokens > 0:
-                        logger.info(
-                            "LLM input token observation. model_ref=%s provider=%s model=%s "
-                            "estimated_tokens=%s input_tokens=%s error_ratio=%.6f",
-                            model.model_ref,
-                            model.provider,
-                            model_name,
-                            estimated_tokens,
-                            input_tokens,
-                            (estimated_tokens - input_tokens) / input_tokens,
-                        )
-                    if chunk.content_delta:
-                        text_parts.append(chunk.content_delta)
-                        if not has_visible_text and chunk.content_delta.strip():
-                            has_visible_text = True
-                        if has_visible_text:
-                            yield AssistantDelta(message_id=message_id, content=chunk.content_delta)
-                    tool_calls.extend(chunk.tool_calls)
+                llm_start = self._timing.now() if self._timing is not None else 0.0
+                try:
+                    async for chunk in model.stream_chat(prepared.messages, request.tools):
+                        input_tokens = chunk.usage.get("input_tokens", 0)
+                        if input_tokens > 0:
+                            logger.info(
+                                "LLM input token observation. model_ref=%s provider=%s model=%s "
+                                "estimated_tokens=%s input_tokens=%s error_ratio=%.6f",
+                                model.model_ref,
+                                model.provider,
+                                model_name,
+                                estimated_tokens,
+                                input_tokens,
+                                (estimated_tokens - input_tokens) / input_tokens,
+                            )
+                        if chunk.content_delta:
+                            text_parts.append(chunk.content_delta)
+                            if not has_visible_text and chunk.content_delta.strip():
+                                has_visible_text = True
+                            if has_visible_text:
+                                if self._timing is not None:
+                                    self._timing.mark_first_output()
+                                yield AssistantDelta(
+                                    message_id=message_id, content=chunk.content_delta
+                                )
+                        tool_calls.extend(chunk.tool_calls)
+                finally:
+                    if self._timing is not None:
+                        self._timing.record_llm_call(self._timing.elapsed_ms(llm_start))
                 prepared.completed = bool(tool_calls or has_visible_text)
 
             assistant_text = "".join(text_parts)
@@ -191,6 +214,8 @@ class AgentEngine:
                     code="empty_response", message="LLM returned an empty response."
                 )
                 return
+            if self._timing is not None:
+                self._timing.mark_first_output()
             yield AssistantFinal(message_id=message_id, content=assistant_text)
             return
         yield ExecutionError(
@@ -242,8 +267,19 @@ class AgentEngine:
                 assistant_text=assistant_text if assistant_text.strip() else "",
                 assistant_message_id=assistant_message_id,
             )
+            if self._timing is not None:
+                self._timing.mark_first_output()
             yield tool_use
-            result = await self._tools.execute(call, tool_message_id=tool_use.message_id)
+            tool_start = self._timing.now() if self._timing is not None else 0.0
+            suspended = False
+            try:
+                result = await self._tools.execute(call, tool_message_id=tool_use.message_id)
+                suspended = result.mode is ToolResultMode.SUSPENDED and isinstance(
+                    result.output, AskSuspension
+                )
+            finally:
+                if self._timing is not None and not suspended:
+                    self._timing.record_tool_call(self._timing.elapsed_ms(tool_start))
             if result.mode is ToolResultMode.SUSPENDED:
                 if not isinstance(result.output, AskSuspension):
                     result = ToolResult(

@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import math
+from collections.abc import Callable
 from typing import Protocol
 
 from gewu_agent_runtime.domain import ConversationState
 from gewu_core.time import utc_now
+
+logger = logging.getLogger(__name__)
 
 
 class RedisStateClient(Protocol):
@@ -28,12 +32,14 @@ class RedisStateCache:
         *,
         key_prefix: str = "gewu:agent-runtime:state",
         default_ttl_seconds: int = 3_600,
+        default_ttl_seconds_provider: Callable[[], int] | None = None,
     ) -> None:
         if default_ttl_seconds < 1:
             raise ValueError("default_ttl_seconds must be positive.")
         self._client = client
         self._prefix = key_prefix.rstrip(":")
         self._default_ttl = default_ttl_seconds
+        self._default_ttl_provider = default_ttl_seconds_provider
 
     async def get(self, conversation_id: str, kind: str) -> ConversationState | None:
         value = await self._client.get(self._key(conversation_id, kind))
@@ -52,10 +58,25 @@ class RedisStateCache:
             return None
         return state
 
+    def _resolve_default_ttl(self) -> int:
+        if self._default_ttl_provider is not None:
+            try:
+                raw = self._default_ttl_provider()
+                if isinstance(raw, bool):
+                    raise TypeError("default_ttl_seconds cannot be bool")
+                return max(1, int(raw))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Redis state cache TTL provider failed; using default exception_type=%s",
+                    type(exc).__name__,
+                )
+        return self._default_ttl
+
     async def set(self, state: ConversationState) -> None:
-        ttl = self._default_ttl
         if state.expires_at is not None:
             ttl = max(1, math.ceil((state.expires_at - utc_now()).total_seconds()))
+        else:
+            ttl = self._resolve_default_ttl()
         await self._client.set(
             self._key(state.conversation_id, state.kind),
             state.model_dump_json(),

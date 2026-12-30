@@ -58,6 +58,7 @@ def start_renewal(
     *,
     acquired_at: float,
     execution_finished: asyncio.Event,
+    initial_ttl: float | None = None,
     log: logging.Logger = logger,
 ) -> asyncio.Task[None] | None:
     """Spawn periodic lease renewal until execution finishes or lease ownership is lost."""
@@ -68,13 +69,48 @@ def start_renewal(
 
     async def renew() -> None:
         loop = asyncio.get_running_loop()
-        ttl = run_lease.ttl_seconds
-        deadline = asyncio.timeout_at(acquired_at + ttl if ttl is not None else None)
+        current_interval = interval
+        current_ttl = initial_ttl
+        if current_ttl is None:
+            try:
+                current_ttl = run_lease.ttl_seconds
+            except Exception as exc:  # noqa: BLE001
+                log.warning(
+                    "Initial agent run lease TTL read failed exception_type=%s",
+                    type(exc).__name__,
+                )
+        deadline = asyncio.timeout_at(
+            acquired_at + current_ttl if current_ttl is not None else None
+        )
         try:
             async with deadline:
                 while True:
-                    await asyncio.sleep(interval)
+                    try:
+                        next_interval = run_lease.renewal_interval_seconds
+                        if next_interval is not None and next_interval > 0:
+                            current_interval = next_interval
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "Agent run lease interval provider failed; keeping previous "
+                            "exception_type=%s",
+                            type(exc).__name__,
+                        )
+                    sleep_seconds = current_interval
+                    if current_ttl is not None:
+                        sleep_seconds = min(sleep_seconds, current_ttl / 3)
+                    await asyncio.sleep(sleep_seconds)
                     requested_at = loop.time()
+                    ttl_before = current_ttl
+                    try:
+                        next_ttl = run_lease.ttl_seconds
+                        if next_ttl is not None and next_ttl > 0:
+                            ttl_before = next_ttl
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning(
+                            "Agent run lease TTL provider failed; keeping previous "
+                            "exception_type=%s",
+                            type(exc).__name__,
+                        )
                     try:
                         renewed = await run_lease.renew(run.conversation_id, run.run_id)
                     except Exception as exc:  # noqa: BLE001
@@ -92,9 +128,22 @@ def start_renewal(
                         or (expires_at is not None and loop.time() >= expires_at)
                     ):
                         break
-                    if ttl is not None:
+                    ttl_after = ttl_before
+                    try:
+                        refreshed_ttl = run_lease.ttl_seconds
+                        if refreshed_ttl is not None and refreshed_ttl > 0:
+                            ttl_after = refreshed_ttl
+                    except Exception:  # noqa: BLE001
+                        pass
+                    effective_ttl = (
+                        min(ttl_before, ttl_after)
+                        if ttl_before is not None and ttl_after is not None
+                        else (ttl_after if ttl_after is not None else ttl_before)
+                    )
+                    current_ttl = effective_ttl
+                    if effective_ttl is not None:
                         # Start at request send time, not response arrival time.
-                        deadline.reschedule(requested_at + ttl)
+                        deadline.reschedule(requested_at + effective_ttl)
         except TimeoutError:
             if not deadline.expired():
                 raise
@@ -136,7 +185,8 @@ def start_lease_monitor(
                 continue
             if status is RunLeaseStatus.CANCEL_REQUESTED:
                 cancel_requested.set()
-                owner_task.cancel()
+                if not execution_finished.is_set():
+                    owner_task.cancel()
             else:
                 lost.set()
                 if not execution_finished.is_set():

@@ -9,6 +9,7 @@ from gewu_agent_runtime.domain import (
     AgentRunStatus,
     ConversationState,
     NewConversationMessage,
+    RunTimingSummary,
 )
 from gewu_agent_runtime.persistence.errors import ConcurrentWriteError, MessageWriteConflictError
 from gewu_agent_runtime.persistence.memory.base import InMemoryStoreBase
@@ -147,6 +148,7 @@ class InMemoryStateStoreMixin(InMemoryStoreBase):
         *,
         state: ConversationState,
         message: NewConversationMessage,
+        timing_summary: RunTimingSummary | None = None,
     ) -> AgentRun | None:
         if (
             state.kind != "pending_ask"
@@ -189,9 +191,14 @@ class InMemoryStateStoreMixin(InMemoryStoreBase):
                     "updated_at": now,
                 }
             )
-            waiting = run.model_copy(
-                update={"status": AgentRunStatus.WAITING_INPUT, "updated_at": now}
-            )
+            waiting_updates: dict[str, object] = {
+                "status": AgentRunStatus.WAITING_INPUT,
+                "updated_at": now,
+            }
+            if timing_summary is not None:
+                waiting_updates["duration_ms"] = timing_summary.duration_ms
+                waiting_updates["timing_summary"] = timing_summary
+            waiting = run.model_copy(update=waiting_updates)
             self._runs[run_id] = waiting
             return waiting.model_copy(deep=True)
 
@@ -235,12 +242,25 @@ class InMemoryStateStoreMixin(InMemoryStoreBase):
             self._conversations[run.conversation_id] = conversation.model_copy(
                 update={"next_sequence": conversation.next_sequence + 1, "updated_at": now}
             )
+            resolved_timing = (
+                run.timing_summary.with_wall_ms(started_at=run.started_at, finished_at=now)
+                if run.timing_summary is not None
+                else None
+            )
             resolved = run.model_copy(
                 update={
                     "status": AgentRunStatus.CANCELLED,
                     "error_code": error_code,
                     "error_message": error_message,
                     "finished_at": now,
+                    **(
+                        {
+                            "duration_ms": resolved_timing.duration_ms,
+                            "timing_summary": resolved_timing,
+                        }
+                        if resolved_timing is not None
+                        else {}
+                    ),
                     "updated_at": now,
                 }
             )

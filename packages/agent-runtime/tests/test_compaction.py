@@ -1447,3 +1447,356 @@ async def test_compaction_extracts_fenced_summary_in_single_model_call(
     assert len(model.requests) == 1
     assert result is not None
     assert result.summary == "## 当前目标\n排查一号多终端开户异常"
+
+
+async def test_micro_compact_scheme_b_applies_to_summarizer_and_respects_exclusions(
+    principal: PrincipalRef,
+) -> None:
+    from gewu_agent_runtime.compaction import MicroCompactPolicy
+
+    store = _TrackingRuntimeStore()
+    messages: list[NewConversationMessage] = [
+        NewConversationMessage(
+            role=MessageRole.USER,
+            kind=MessageKind.INPUT,
+            content="核查问题 " * 100,
+        ),
+        NewConversationMessage(
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.TOOL_USE,
+            content="调用业务查询",
+            payload={
+                "tool_call_id": "call-biz-1",
+                "tool_name": "query_business_data",
+                "arguments": {"sql": "SELECT 1"},
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.TOOL,
+            kind=MessageKind.TOOL_RESULT,
+            payload={
+                "tool_call_id": "call-biz-1",
+                "tool_name": "query_business_data",
+                "result": {"rows": "OLD_BIZ_SECRET_PAYLOAD " * 200},
+                "is_error": False,
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.TOOL_USE,
+            content="追问用户",
+            payload={
+                "tool_call_id": "call-ask-1",
+                "tool_name": "ask_user",
+                "arguments": {"question": "手机号"},
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.TOOL,
+            kind=MessageKind.TOOL_RESULT,
+            payload={
+                "tool_call_id": "call-ask-1",
+                "tool_name": "ask_user",
+                "result": {"answer": "KEEP_ASK_USER_ANSWER"},
+                "is_error": False,
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.TOOL_USE,
+            content="报错工具",
+            payload={
+                "tool_call_id": "call-err-1",
+                "tool_name": "shared_wiki_read",
+                "arguments": {"pageId": "1"},
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.TOOL,
+            kind=MessageKind.TOOL_RESULT,
+            payload={
+                "tool_call_id": "call-err-1",
+                "tool_name": "shared_wiki_read",
+                "result": {"error": "KEEP_ERROR_DETAIL"},
+                "is_error": True,
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.USER,
+            kind=MessageKind.INPUT,
+            content="继续排查 " * 20,
+        ),
+        NewConversationMessage(
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.TOOL_USE,
+            content="最近一次查询",
+            payload={
+                "tool_call_id": "call-biz-2",
+                "tool_name": "shared_wiki_search",
+                "arguments": {"query": "宽带"},
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.TOOL,
+            kind=MessageKind.TOOL_RESULT,
+            payload={
+                "tool_call_id": "call-biz-2",
+                "tool_name": "shared_wiki_search",
+                "result": {"content": "RECENT_KEPT_TOOL_RESULT " * 5},
+                "is_error": False,
+            },
+        ),
+    ]
+    conversation, run = await _running_conversation(store, principal, tuple(messages))
+    model = ScriptedCompactionModel(["压缩完成"], context_window=4_000, max_output_tokens=500)
+    policy = CompactionPolicy(
+        trigger_percent=30,
+        target_percent=25,
+        summary_max_chars=1800,
+        micro_compact=MicroCompactPolicy(keep_recent_tool_results=1, tool_mode="all"),
+    )
+
+    result: FullCompactResult | None = None
+    async for event in CompactionService(store).prepare_events(
+        conversation.conversation_id,
+        run_id=run.run_id,
+        request_id=run.request_id,
+        system_prompt="system",
+        current_input_message=None,
+        tools=(),
+        policy=policy,
+        model=model,
+        file_state_cache=FileStateCache(),
+        skill_state={},
+    ):
+        if isinstance(event, FullCompactResult):
+            result = event
+
+    assert result is not None
+    assert result.compacted is True
+    assert len(model.requests) >= 1
+    sys_text = model.requests[0][0].content
+    user_text = model.requests[0][1].content
+    assert "1800" in sys_text
+    assert "OLD_BIZ_SECRET_PAYLOAD" not in user_text
+    assert "[Old tool result content cleared]" in user_text
+    assert "KEEP_ASK_USER_ANSWER" in user_text
+    assert "KEEP_ERROR_DETAIL" in user_text
+
+
+def test_micro_compact_selected_mode_only_clears_selected_tools() -> None:
+    from gewu_agent_runtime.compaction import MicroCompactPolicy
+
+    policy = MicroCompactPolicy(
+        keep_recent_tool_results=0,
+        tool_mode="selected",
+        tool_names=frozenset({"query_business_data"}),
+    )
+    assert policy.is_compactable_tool("query_business_data") is True
+    assert policy.is_compactable_tool("shared_wiki_read") is False
+    assert policy.is_compactable_tool("read") is False
+
+
+async def test_compaction_recovers_length_truncated_summary_without_repair_call(
+    principal: PrincipalRef,
+) -> None:
+    class _LengthTruncatedModel:
+        model_ref = "scripted:truncated"
+        model_name = "scripted"
+        context_window = 20_000
+        max_output_tokens = 2_000
+
+        def __init__(self) -> None:
+            self.requests: list[tuple[Message, ...]] = []
+
+        async def stream_chat(self, messages, tools):
+            self.requests.append(tuple(messages))
+            yield ModelStreamChunk(
+                content_delta="<Summary>\n## Current goals\n已截断但有价值的摘要</Sum",
+                finish_reason="length",
+            )
+
+    store = _TrackingRuntimeStore()
+    conversation, run = await _running_conversation(
+        store,
+        principal,
+        tuple(
+            NewConversationMessage(
+                role=MessageRole.USER,
+                kind=MessageKind.INPUT,
+                content="very long context " * 500,
+            )
+            for _ in range(4)
+        ),
+    )
+    model = _LengthTruncatedModel()
+
+    result: FullCompactResult | None = None
+    async for event in CompactionService(store).prepare_events(
+        conversation.conversation_id,
+        run_id=run.run_id,
+        request_id=run.request_id,
+        system_prompt="system",
+        current_input_message=None,
+        tools=(),
+        policy=CompactionPolicy(trigger_percent=35, target_percent=30),
+        model=model,
+        file_state_cache=FileStateCache(),
+        skill_state={},
+    ):
+        if isinstance(event, FullCompactResult):
+            result = event
+
+    assert len(model.requests) == 1
+    assert result is not None
+    assert result.summary == "## Current goals\n已截断但有价值的摘要"
+
+
+async def test_mid_run_compaction_clears_live_tool_results_without_mutating_live_projection(
+    principal: PrincipalRef,
+) -> None:
+    from gewu_agent_runtime.compaction import MicroCompactPolicy
+
+    store = _TrackingRuntimeStore()
+    messages = (
+        NewConversationMessage(
+            role=MessageRole.USER,
+            kind=MessageKind.INPUT,
+            content="排查宽带报错 " * 100,
+        ),
+        NewConversationMessage(
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.TOOL_USE,
+            content="查询业务数据",
+            payload={
+                "tool_call_id": "call-live-1",
+                "tool_name": "query_business_data",
+                "arguments": {"sql": "SELECT 1"},
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.TOOL,
+            kind=MessageKind.TOOL_RESULT,
+            payload={
+                "tool_call_id": "call-live-1",
+                "tool_name": "query_business_data",
+                "result": {"rows": "LIVE_HUGE_PAYLOAD " * 300},
+                "is_error": False,
+            },
+        ),
+        NewConversationMessage(
+            role=MessageRole.USER,
+            kind=MessageKind.INPUT,
+            content="继续查 " * 20,
+        ),
+    )
+    conversation, run = await _running_conversation(store, principal, messages)
+    live_messages = (
+        Message.tool(
+            tool_call_id="call-live-1",
+            content=json.dumps({"rows": "LIVE_HUGE_PAYLOAD " * 300}, ensure_ascii=False),
+        ),
+    )
+    model = ScriptedCompactionModel(["压缩完成"], context_window=4_000, max_output_tokens=500)
+    policy = CompactionPolicy(
+        trigger_percent=20,
+        target_percent=15,
+        micro_compact=MicroCompactPolicy(keep_recent_tool_results=5, tool_mode="all"),
+    )
+
+    result: FullCompactResult | None = None
+    async for event in CompactionService(store).prepare_events(
+        conversation.conversation_id,
+        run_id=run.run_id,
+        request_id=run.request_id,
+        system_prompt="system",
+        current_input_message=None,
+        tools=(),
+        policy=policy,
+        model=model,
+        file_state_cache=FileStateCache(),
+        skill_state={},
+        allow_tool_boundaries=True,
+        live_messages=live_messages,
+    ):
+        if isinstance(event, FullCompactResult):
+            result = event
+
+    assert result is not None
+    assert result.compacted is True
+    assert len(model.requests) >= 1
+    user_text = model.requests[0][1].content
+    assert "LIVE_HUGE_PAYLOAD" not in user_text
+    assert "[Old tool result content cleared]" in user_text
+
+
+async def test_summarize_cumulative_applies_micro_compact_to_tail_slice() -> None:
+    from datetime import UTC, datetime
+
+    from gewu_agent_runtime.compaction import MicroCompactPolicy
+    from gewu_agent_runtime.compaction.contracts import (
+        CompactionBudget,
+        HeuristicTokenEstimator,
+        LiveToolResults,
+    )
+    from gewu_agent_runtime.compaction.summarizer import summarize_cumulative
+    from gewu_agent_runtime.domain import ConversationMessage
+
+    now = datetime.now(UTC)
+    messages = (
+        ConversationMessage(
+            message_id="m1",
+            conversation_id="conv-1",
+            run_id="run-1",
+            sequence=1,
+            role=MessageRole.USER,
+            kind=MessageKind.INPUT,
+            content="请查询宽带工单",
+            created_at=now,
+        ),
+        ConversationMessage(
+            message_id="m2",
+            conversation_id="conv-1",
+            run_id="run-1",
+            sequence=2,
+            role=MessageRole.TOOL,
+            kind=MessageKind.TOOL_RESULT,
+            payload={
+                "tool_call_id": "call-ok",
+                "tool_name": "query_business_data",
+                "result": {"rows": "HUGE_OK_TAIL_PAYLOAD"},
+                "is_error": False,
+            },
+            created_at=now,
+        ),
+        ConversationMessage(
+            message_id="m3",
+            conversation_id="conv-1",
+            run_id="run-1",
+            sequence=3,
+            role=MessageRole.TOOL,
+            kind=MessageKind.TOOL_RESULT,
+            payload={
+                "tool_call_id": "call-err",
+                "tool_name": "query_business_data",
+                "result": {"error": "KEEP_ERROR_DETAIL"},
+                "is_error": True,
+            },
+            created_at=now,
+        ),
+    )
+    model = ScriptedCompactionModel(["压缩完成"], context_window=8_000, max_output_tokens=500)
+    summary = await summarize_cumulative(
+        model,
+        "",
+        messages,
+        budget=CompactionBudget(max_messages=100, max_pages=10, wall_time_seconds=30.0),
+        estimator=HeuristicTokenEstimator(),
+        live_results=LiveToolResults(),
+        micro_compact_policy=MicroCompactPolicy(keep_recent_tool_results=5, tool_mode="all"),
+    )
+    assert summary == "压缩完成"
+    user_text = model.requests[0][1].content
+    assert "HUGE_OK_TAIL_PAYLOAD" not in user_text
+    assert "[Old tool result content cleared]" in user_text
+    assert "KEEP_ERROR_DETAIL" in user_text

@@ -52,11 +52,14 @@ class AttachmentCleanupService:
         self._pending_ttl_hours = pending_ttl_hours
         self._batch_size = batch_size
 
-    async def cleanup(self) -> AttachmentCleanupResult:
+    async def cleanup(self, *, pending_ttl_hours: int | None = None) -> AttachmentCleanupResult:
         """Delete one bounded batch while retaining failed references for retry."""
 
+        ttl_hours = (
+            self._pending_ttl_hours if pending_ttl_hours is None else max(1, pending_ttl_hours)
+        )
         candidates = await self._store.list_attachment_cleanup_candidates(
-            pending_before=utc_now() - timedelta(hours=self._pending_ttl_hours),
+            pending_before=utc_now() - timedelta(hours=ttl_hours),
             storage_backend=self._object_store.storage_backend,
             limit=self._batch_size,
         )

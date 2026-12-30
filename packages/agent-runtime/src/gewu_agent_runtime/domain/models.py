@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal, Self
 
@@ -217,6 +217,44 @@ class ConversationCompactionCommit(BaseModel):
     delete_state_kinds: tuple[str, ...] = ()
 
 
+class RunTimingSummary(BaseModel):
+    """Structured per-run execution timing breakdown in milliseconds."""
+
+    model_config = ConfigDict(frozen=True)
+
+    duration_ms: int = Field(ge=0)
+    prepare_ms: int = Field(default=0, ge=0)
+    image_analysis_ms: int = Field(default=0, ge=0)
+    compaction_ms: int = Field(default=0, ge=0)
+    ttft_ms: int | None = Field(default=None, ge=0)
+    llm_ms: int = Field(default=0, ge=0)
+    llm_calls: int = Field(default=0, ge=0)
+    tool_ms: int = Field(default=0, ge=0)
+    tool_calls: int = Field(default=0, ge=0)
+    wall_ms: int | None = Field(default=None, ge=0)
+
+    def with_wall_ms(
+        self,
+        *,
+        started_at: datetime | None,
+        finished_at: datetime,
+    ) -> RunTimingSummary:
+        if started_at is None:
+            return self
+        start_utc = (
+            started_at.replace(tzinfo=UTC)
+            if started_at.tzinfo is None
+            else started_at.astimezone(UTC)
+        )
+        end_utc = (
+            finished_at.replace(tzinfo=UTC)
+            if finished_at.tzinfo is None
+            else finished_at.astimezone(UTC)
+        )
+        raw_wall = round((end_utc - start_utc).total_seconds() * 1000)
+        return self.model_copy(update={"wall_ms": max(self.duration_ms, max(0, raw_wall))})
+
+
 class AgentRun(BaseModel):
     """Durable record for one caller invocation or suspended continuation."""
 
@@ -236,6 +274,8 @@ class AgentRun(BaseModel):
     error_message: str = ""
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    duration_ms: int | None = Field(default=None, ge=0)
+    timing_summary: RunTimingSummary | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 

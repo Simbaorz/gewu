@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Callable
 from typing import Protocol
 
 from gewu_agent_runtime.coordination import RunLeaseStatus
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_LEASE_TTL_SECONDS = 300
 DEFAULT_RENEWAL_INTERVAL_SECONDS = 30.0
@@ -64,6 +68,7 @@ class RedisRunLease:
         key_prefix: str = "gewu:agent-runtime",
         ttl_seconds: int = DEFAULT_LEASE_TTL_SECONDS,
         renewal_interval_seconds: float | None = None,
+        ttl_seconds_provider: Callable[[], int] | None = None,
     ) -> None:
         if ttl_seconds < 3:
             raise ValueError("ttl_seconds must be at least 3.")
@@ -77,11 +82,29 @@ class RedisRunLease:
         self._client = client
         self._prefix = key_prefix.rstrip(":")
         self._ttl_ms = ttl_seconds * 1_000
-        self._renewal_interval_seconds = resolved_renewal_interval
+        self._fixed_renewal_interval_seconds = renewal_interval_seconds
+        self._ttl_seconds_provider = ttl_seconds_provider
+
+    def _current_ttl_seconds(self) -> int:
+        if self._ttl_seconds_provider is not None:
+            try:
+                raw = self._ttl_seconds_provider()
+                if isinstance(raw, bool):
+                    raise TypeError("ttl_seconds cannot be bool")
+                return max(int(raw), 3)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Redis run lease TTL provider failed; using default exception_type=%s",
+                    type(exc).__name__,
+                )
+        return self._ttl_ms // 1_000
+
+    def _current_ttl_ms(self) -> int:
+        return self._current_ttl_seconds() * 1_000
 
     @property
     def ttl_seconds(self) -> float:
-        return self._ttl_ms / 1_000
+        return float(self._current_ttl_seconds())
 
     @property
     def monitor_interval_seconds(self) -> float:
@@ -89,7 +112,12 @@ class RedisRunLease:
 
     @property
     def renewal_interval_seconds(self) -> float:
-        return self._renewal_interval_seconds
+        current_ttl = self._current_ttl_seconds()
+        if self._fixed_renewal_interval_seconds is not None:
+            if self._ttl_seconds_provider is None:
+                return self._fixed_renewal_interval_seconds
+            return min(self._fixed_renewal_interval_seconds, current_ttl / 3)
+        return min(DEFAULT_RENEWAL_INTERVAL_SECONDS, current_ttl / 3)
 
     async def acquire(self, conversation_id: str, run_id: str) -> bool:
         result = await self._client.eval(
@@ -97,7 +125,7 @@ class RedisRunLease:
             1,
             self._key(conversation_id),
             run_id,
-            self._ttl_ms,
+            self._current_ttl_ms(),
         )
         return _int_value(result) == 1
 
@@ -107,7 +135,7 @@ class RedisRunLease:
             1,
             self._key(conversation_id),
             run_id,
-            self._ttl_ms,
+            self._current_ttl_ms(),
         )
         return _int_value(result) == 1
 

@@ -9,9 +9,11 @@ from sqlalchemy.exc import IntegrityError
 
 from gewu_agent_runtime.adapters.mysql.mappers import (
     message_row,
+    parse_timing_summary,
     run_from_row,
     state_from_row,
     state_row,
+    utc,
 )
 from gewu_agent_runtime.adapters.mysql.schema import (
     AgentRunRow,
@@ -24,6 +26,7 @@ from gewu_agent_runtime.domain import (
     AgentRunStatus,
     ConversationState,
     NewConversationMessage,
+    RunTimingSummary,
 )
 from gewu_agent_runtime.persistence.errors import ConcurrentWriteError
 from gewu_agent_runtime.persistence.protected import stored_message
@@ -243,6 +246,7 @@ class SqlAlchemyStateStoreMixin(SqlAlchemyStoreBase):
         *,
         state: ConversationState,
         message: NewConversationMessage,
+        timing_summary: RunTimingSummary | None = None,
     ) -> AgentRun | None:
         if (
             state.kind != "pending_ask"
@@ -298,6 +302,9 @@ class SqlAlchemyStateStoreMixin(SqlAlchemyStoreBase):
                     conversation.active_run_id = None
                     conversation.updated_at = now
                     run.status = AgentRunStatus.WAITING_INPUT.value
+                    if timing_summary is not None:
+                        run.duration_ms = timing_summary.duration_ms
+                        run.timing_summary = timing_summary.model_dump(mode="json")
                     run.updated_at = now
                     await session.flush()
                     return run_from_row(run)
@@ -368,6 +375,14 @@ class SqlAlchemyStateStoreMixin(SqlAlchemyStoreBase):
                     run.error_code = error_code
                     run.error_message = error_message
                     run.finished_at = now
+                    existing_timing = parse_timing_summary(run.id, run.timing_summary)
+                    if existing_timing is not None:
+                        finalized = existing_timing.with_wall_ms(
+                            started_at=utc(run.started_at),
+                            finished_at=now,
+                        )
+                        run.duration_ms = finalized.duration_ms
+                        run.timing_summary = finalized.model_dump(mode="json")
                     run.updated_at = now
                     await session.flush()
                     return run_from_row(run)

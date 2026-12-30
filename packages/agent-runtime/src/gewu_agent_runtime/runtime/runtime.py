@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AsyncExitStack, aclosing, suppress
 from typing import Any, Literal
 
@@ -28,6 +28,7 @@ from gewu_agent_runtime.domain import (
     ConversationState,
     ConversationStatus,
     MessageKind,
+    RunTimingSummary,
     SubagentEvent,
 )
 from gewu_agent_runtime.engine import (
@@ -39,6 +40,7 @@ from gewu_agent_runtime.engine import (
     ExecutionError,
     ExecutionRequest,
     FullCompactProgress,
+    RunTimingRecorder,
     ToolResultEvent,
     ToolUse,
 )
@@ -63,6 +65,7 @@ from gewu_agent_runtime.persistence import (
 )
 from gewu_agent_runtime.runtime.contracts import (
     AskAnswer,
+    ImageAnalysisProgress,
     PreparedAgentTurn,
     RuntimeCompactionBoundary,
     RuntimeConversationSnapshot,
@@ -140,6 +143,7 @@ class AgentRuntime:
         queue_capacity: int = 128,
         admission_timeout_seconds: float = 5.0,
         pending_ask_cleanup_interval_seconds: int = 60,
+        pending_ask_cleanup_interval_seconds_provider: Callable[[], int] | None = None,
     ) -> None:
         self._store = store
         self._run_lease = run_lease or InMemoryRunLease()
@@ -163,16 +167,31 @@ class AgentRuntime:
             pending_ask_cleanup_interval_seconds,
             60,
         )
+        self._pending_ask_cleanup_interval_seconds_provider = (
+            pending_ask_cleanup_interval_seconds_provider
+        )
         self._pending_ask_cleanup_task: asyncio.Task[None] | None = None
         self._active_turns: dict[
             tuple[str, str],
-            tuple[asyncio.Task[Any], asyncio.Event, asyncio.Event],
+            tuple[asyncio.Task[Any], asyncio.Event, asyncio.Event, asyncio.Event],
         ] = {}
 
     @property
     def pending_ask_cleanup_interval_seconds(self) -> int:
         """Return the maintenance interval with its minimum supported floor."""
 
+        if self._pending_ask_cleanup_interval_seconds_provider is not None:
+            try:
+                raw = self._pending_ask_cleanup_interval_seconds_provider()
+                if isinstance(raw, bool):
+                    raise TypeError("pending_ask_cleanup_interval_seconds cannot be bool")
+                return max(int(raw), 60)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Pending Ask cleanup interval provider failed; using default "
+                    "exception_type=%s",
+                    type(exc).__name__,
+                )
         return self._pending_ask_cleanup_interval_seconds
 
     def start(self) -> None:
@@ -220,7 +239,8 @@ class AgentRuntime:
     async def _run_pending_ask_cleanup(self) -> None:
         while True:
             try:
-                await asyncio.sleep(self.pending_ask_cleanup_interval_seconds)
+                interval = self.pending_ask_cleanup_interval_seconds
+                await asyncio.sleep(interval)
                 await self.cleanup_expired_pending_asks()
             except asyncio.CancelledError:
                 raise
@@ -229,6 +249,7 @@ class AgentRuntime:
                     "Pending Ask cleanup failed exception_type=%s",
                     type(exc).__name__,
                 )
+                await asyncio.sleep(self._pending_ask_cleanup_interval_seconds)
 
     async def start_prepared_turn(self, prepared: PreparedAgentTurn) -> TurnSession:
         """Start one host-authorized turn without interpreting subscriber policy."""
@@ -286,6 +307,16 @@ class AgentRuntime:
         run = await self._store.create_run(proposed)
         replayed = run.run_id != proposed.run_id and run.status is not AgentRunStatus.PENDING
 
+        session: TurnSession | None = None
+
+        def record_run(updated_run: AgentRun) -> None:
+            if session is not None:
+                session.record_run(updated_run)
+
+        def record_timing(summary: RunTimingSummary) -> None:
+            if session is not None:
+                session.record_timing_summary(summary)
+
         def factory() -> AsyncGenerator[RuntimeEvent, None]:
             if replayed:
                 return self._replay(run)
@@ -296,9 +327,12 @@ class AgentRuntime:
                 expected=(AgentRunStatus.PENDING,),
                 append_input=True,
                 attachments=request.attachments,
+                on_run_updated=record_run,
+                on_timing=record_timing,
             )
 
-        return TurnSession(run=run, replayed=replayed, stream_factory=factory)
+        session = TurnSession(run=run, replayed=replayed, stream_factory=factory)
+        return session
 
     async def resume_ask(
         self,
@@ -324,6 +358,16 @@ class AgentRuntime:
         if request_id is not None:
             run = run.model_copy(update={"request_id": request_id})
 
+        session: TurnSession | None = None
+
+        def record_run(updated_run: AgentRun) -> None:
+            if session is not None:
+                session.record_run(updated_run)
+
+        def record_timing(summary: RunTimingSummary) -> None:
+            if session is not None:
+                session.record_timing_summary(summary)
+
         async def stream() -> AsyncGenerator[RuntimeEvent, None]:
             async with aclosing(
                 self._execute(
@@ -332,12 +376,15 @@ class AgentRuntime:
                     bindings_factory=bindings_factory,
                     expected=(AgentRunStatus.WAITING_INPUT,),
                     answer=answer,
+                    on_run_updated=record_run,
+                    on_timing=record_timing,
                 )
             ) as events:
                 async for event in events:
                     yield event
 
-        return TurnSession(run=run, replayed=False, stream_factory=stream)
+        session = TurnSession(run=run, replayed=False, stream_factory=stream)
+        return session
 
     async def inspect_conversation(
         self,
@@ -596,9 +643,10 @@ class AgentRuntime:
             return None
         active = self._active_turns.get((conversation_id, owner))
         if active is not None:
-            task, cancel_requested, _ = active
+            task, cancel_requested, _, execution_finished = active
             cancel_requested.set()
-            task.cancel()
+            if not execution_finished.is_set():
+                task.cancel()
         return owner
 
     async def _resolve_conversation(self, request: TurnRequest) -> Conversation:
@@ -625,7 +673,14 @@ class AgentRuntime:
         answer: AskAnswer | None = None,
         append_input: bool = False,
         attachments: Sequence[AttachmentRef] = (),
+        on_run_updated: Callable[[AgentRun], None] | None = None,
+        on_timing: Callable[[RunTimingSummary], None] | None = None,
     ) -> AsyncGenerator[RuntimeEvent, None]:
+        timing = RunTimingRecorder(
+            base=run.timing_summary,
+            base_duration_ms=run.duration_ms,
+            started_at=run.started_at,
+        )
         try:
             lease = await self._admission.acquire()
         except AsyncAdmissionCapacityExceededError:
@@ -634,6 +689,7 @@ class AgentRuntime:
                 message="Agent runtime is temporarily unavailable.",
             )
             if answer is None:
+                timing_summary = timing.snapshot(finished_at=utc_now())
                 with suppress(ConcurrentWriteError):
                     await self._store.transition_run(
                         run.run_id,
@@ -641,7 +697,10 @@ class AgentRuntime:
                         status=AgentRunStatus.FAILED,
                         error_code=error.code,
                         error_message=error.message,
+                        timing_summary=timing_summary,
                     )
+                    if on_timing is not None:
+                        on_timing(timing_summary)
             yield error
             return
         terminal_event: RuntimeEvent | None = None
@@ -655,6 +714,9 @@ class AgentRuntime:
                     answer=answer,
                     append_input=append_input,
                     attachments=attachments,
+                    timing=timing,
+                    on_run_updated=on_run_updated,
+                    on_timing=on_timing,
                 )
             ) as events:
                 async for event in events:
@@ -679,7 +741,91 @@ class AgentRuntime:
         answer: AskAnswer | None = None,
         append_input: bool = False,
         attachments: Sequence[AttachmentRef] = (),
+        timing: RunTimingRecorder | None = None,
+        on_run_updated: Callable[[AgentRun], None] | None = None,
+        on_timing: Callable[[RunTimingSummary], None] | None = None,
     ) -> AsyncGenerator[RuntimeEvent, None]:
+        timing_recorder = timing or RunTimingRecorder(
+            base=run.timing_summary,
+            base_duration_ms=run.duration_ms,
+            started_at=run.started_at,
+        )
+        engine_events: AsyncGenerator[RuntimeEvent, None] | None = None
+
+        def snapshot_timing(*, terminal_state: bool = True) -> RunTimingSummary:
+            return timing_recorder.snapshot(finished_at=utc_now() if terminal_state else None)
+
+        def commit_timing(summary: RunTimingSummary | None) -> None:
+            if on_timing is not None and summary is not None:
+                on_timing(summary)
+
+        async def close_engine_events() -> None:
+            nonlocal engine_events
+            if engine_events is not None:
+                active_stream = engine_events
+                engine_events = None
+                try:
+                    await finish_before_cancelling(active_stream.aclose())
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to close agent engine event stream cleanly "
+                        "run_id=%s exception_type=%s",
+                        run.run_id,
+                        type(exc).__name__,
+                    )
+
+        execution_finished = asyncio.Event()
+
+        async def persist_cancelled(expected_statuses: Sequence[AgentRunStatus]) -> None:
+            # Mark execution finished before terminal persistence so a concurrent
+            # lease-loss renewal cannot cancel timing backfill or drop the terminal event.
+            execution_finished.set()
+            # Close engine_events before snapshotting so AgentEngine's finally blocks
+            # finish recording any in-flight LLM or tool call durations first.
+            await close_engine_events()
+            cancel_timing = snapshot_timing(terminal_state=True)
+            try:
+                updated = await finish_before_cancelling(
+                    self._store.transition_run(
+                        run.run_id,
+                        expected=(*expected_statuses, AgentRunStatus.CANCELLED),
+                        status=AgentRunStatus.CANCELLED,
+                        timing_summary=cancel_timing,
+                    )
+                )
+            except ConcurrentWriteError:
+                stored = await finish_before_cancelling(self._store.get_run(run.run_id))
+                if stored is not None and stored.status is AgentRunStatus.CANCELLED:
+                    commit_timing(stored.timing_summary)
+                else:
+                    raise
+            else:
+                commit_timing(updated.timing_summary or cancel_timing)
+
+        async def persist_lease_lost() -> ExecutionError:
+            execution_finished.set()
+            await close_engine_events()
+            lost_error = ExecutionError(
+                code="run_lease_lost",
+                message="Agent run coordination was lost.",
+            )
+            lost_timing = snapshot_timing(terminal_state=True)
+            with suppress(ConcurrentWriteError):
+                await finish_before_cancelling(
+                    self._events.persist(
+                        run,
+                        lost_error,
+                        ToolSet(),
+                        finish_status=AgentRunStatus.FAILED,
+                        error_code=lost_error.code,
+                        error_message=lost_error.message,
+                        timing_summary=lost_timing,
+                    )
+                )
+                commit_timing(lost_timing)
+            return lost_error
+
+        ttl_before = self._run_lease.ttl_seconds
         acquired_at = asyncio.get_running_loop().time()
         if not await self._run_lease.acquire(run.conversation_id, run.run_id):
             error = ExecutionError(
@@ -687,6 +833,7 @@ class AgentRuntime:
                 message="Conversation already has an active turn.",
             )
             if answer is None:
+                timing_summary = snapshot_timing(terminal_state=True)
                 with suppress(ConcurrentWriteError):
                     await self._store.transition_run(
                         run.run_id,
@@ -694,62 +841,80 @@ class AgentRuntime:
                         status=AgentRunStatus.FAILED,
                         error_code=error.code,
                         error_message=error.message,
+                        timing_summary=timing_summary,
                     )
+                    commit_timing(timing_summary)
             yield error
             return
         renewal_lost = asyncio.Event()
-        ttl = self._run_lease.ttl_seconds
-        valid_until = acquired_at + ttl if ttl is not None else None
-        conversation = None
-        if valid_until is None or asyncio.get_running_loop().time() < valid_until:
-            deadline = asyncio.timeout_at(valid_until)
-            try:
-                async with deadline:
-                    conversation = await self._store.get_conversation(run.conversation_id)
-            except TimeoutError:
-                if not deadline.expired():
-                    raise
-        if valid_until is not None and asyncio.get_running_loop().time() >= valid_until:
-            renewal_lost.set()
-        if (
-            renewal_lost.is_set()
-            or conversation is None
-            or conversation.status is not ConversationStatus.ACTIVE
-        ):
-            error = ExecutionError(
-                code="run_lease_lost" if renewal_lost.is_set() else "conversation_not_active",
-                message=(
-                    "Agent run coordination was lost."
-                    if renewal_lost.is_set()
-                    else "Conversation does not exist or is not active for this actor."
-                ),
+        try:
+            ttl_after = self._run_lease.ttl_seconds
+            ttl = (
+                min(ttl_before, ttl_after)
+                if ttl_before is not None and ttl_after is not None
+                else (ttl_after if ttl_after is not None else ttl_before)
             )
-            if answer is None:
-                with suppress(ConcurrentWriteError):
-                    await self._store.transition_run(
-                        run.run_id,
-                        expected=expected,
-                        status=AgentRunStatus.FAILED,
-                        error_code=error.code,
-                        error_message=error.message,
-                    )
-            await self._release_run_lease(run, renewal_lost)
-            yield error
-            return
-        owner_task = asyncio.current_task()
-        if owner_task is None:
-            await self._release_run_lease(run, renewal_lost)
-            raise RuntimeError("Agent turn must execute inside an asyncio task.")
+            valid_until = acquired_at + ttl if ttl is not None else None
+            conversation = None
+            if valid_until is None or asyncio.get_running_loop().time() < valid_until:
+                deadline = asyncio.timeout_at(valid_until)
+                try:
+                    async with deadline:
+                        conversation = await self._store.get_conversation(run.conversation_id)
+                except TimeoutError:
+                    if not deadline.expired():
+                        raise
+            if valid_until is not None and asyncio.get_running_loop().time() >= valid_until:
+                renewal_lost.set()
+            if (
+                renewal_lost.is_set()
+                or conversation is None
+                or conversation.status is not ConversationStatus.ACTIVE
+            ):
+                error = ExecutionError(
+                    code="run_lease_lost" if renewal_lost.is_set() else "conversation_not_active",
+                    message=(
+                        "Agent run coordination was lost."
+                        if renewal_lost.is_set()
+                        else "Conversation does not exist or is not active for this actor."
+                    ),
+                )
+                if answer is None:
+                    timing_summary = snapshot_timing(terminal_state=True)
+                    with suppress(ConcurrentWriteError):
+                        await self._store.transition_run(
+                            run.run_id,
+                            expected=expected,
+                            status=AgentRunStatus.FAILED,
+                            error_code=error.code,
+                            error_message=error.message,
+                            timing_summary=timing_summary,
+                        )
+                        commit_timing(timing_summary)
+                await self._release_run_lease(run, renewal_lost)
+                yield error
+                return
+            owner_task = asyncio.current_task()
+            if owner_task is None:
+                raise RuntimeError("Agent turn must execute inside an asyncio task.")
+        except BaseException:
+            await finish_before_cancelling(self._release_run_lease(run, renewal_lost))
+            raise
         cancel_requested = asyncio.Event()
-        execution_finished = asyncio.Event()
         active_key = (run.conversation_id, run.run_id)
-        self._active_turns[active_key] = (owner_task, cancel_requested, renewal_lost)
+        self._active_turns[active_key] = (
+            owner_task,
+            cancel_requested,
+            renewal_lost,
+            execution_finished,
+        )
         renewal_task = self._start_renewal(
             run,
             renewal_lost,
             owner_task,
             acquired_at=acquired_at,
             execution_finished=execution_finished,
+            initial_ttl=ttl,
         )
         monitor_task = self._start_lease_monitor(
             run,
@@ -770,41 +935,94 @@ class AgentRuntime:
         try:
             pending_state = None
             if answer is None:
-                await self._start_admitted_run(run, expected, conversation.active_run_id)
+                started_run = await self._start_admitted_run(
+                    run, expected, conversation.active_run_id
+                )
+                if on_run_updated is not None:
+                    on_run_updated(started_run)
+                timing_recorder.set_started_at(started_run.started_at)
                 if append_input:
                     await self._resolve_pending_ask_before_new_input(run)
             else:
                 pending_state = await self._validate_ask_answer(run, answer)
-            if bindings is None:
-                if bindings_factory is None:
-                    raise RuntimeError("Turn bindings are not configured.")
-                bindings = await bindings_factory()
-            if bindings.model_request_context is not None:
-                turn_stack.push_async_callback(bindings.model_request_context.aclose)
-            turn_context = TurnContext(
-                run=run,
-                bindings=bindings,
-                store=self._store,
-                events=self._events,
-                history=self._context,
-                compaction=self._compaction,
-                image_payload_manager=self._image_payload_manager,
-            )
-            if answer is not None and pending_state is not None:
-                try:
-                    await turn_context.prepare_ask_resources(
-                        str(pending_state.payload.get("scene_asset_key") or "")
+            prepare_start = timing_recorder.now()
+            phase_image_ms = 0
+            phase_compaction_ms = 0
+            image_start: float | None = None
+            compaction_start: float | None = None
+            try:
+                if bindings is None:
+                    if bindings_factory is None:
+                        raise RuntimeError("Turn bindings are not configured.")
+                    bindings = await bindings_factory()
+                if bindings.model_request_context is not None:
+                    turn_stack.push_async_callback(bindings.model_request_context.aclose)
+                turn_context = TurnContext(
+                    run=run,
+                    bindings=bindings,
+                    store=self._store,
+                    events=self._events,
+                    history=self._context,
+                    compaction=self._compaction,
+                    image_payload_manager=self._image_payload_manager,
+                )
+                if answer is not None and pending_state is not None:
+                    try:
+                        await turn_context.prepare_ask_resources(
+                            str(pending_state.payload.get("scene_asset_key") or "")
+                        )
+                    except (SceneUnavailableError, SkillUnavailableError, SafeExecutionError) as exc:
+                        yield known_execution_error(exc)
+                        return
+                    started_run = await self._start_admitted_run(
+                        run, expected, conversation.active_run_id
                     )
-                except (SceneUnavailableError, SkillUnavailableError, SafeExecutionError) as exc:
-                    yield known_execution_error(exc)
-                    return
-                await self._start_admitted_run(run, expected, conversation.active_run_id)
-                yield await self._apply_ask_answer(run, answer, pending_state)
-            async with aclosing(
-                turn_context.prepare(turn_stack, append_input=append_input, attachments=attachments)
-            ) as preparation:
-                async for progress in preparation:
-                    yield progress
+                    if on_run_updated is not None:
+                        on_run_updated(
+                            started_run.model_copy(update={"request_id": run.request_id})
+                        )
+                    timing_recorder.set_started_at(started_run.started_at)
+                    yield await self._apply_ask_answer(run, answer, pending_state)
+                async with aclosing(
+                    turn_context.prepare(
+                        turn_stack, append_input=append_input, attachments=attachments
+                    )
+                ) as preparation:
+                    async for progress in preparation:
+                        if isinstance(progress, ImageAnalysisProgress):
+                            if progress.phase == "started":
+                                image_start = timing_recorder.now()
+                            elif image_start is not None:
+                                delta_ms = timing_recorder.elapsed_ms(image_start)
+                                phase_image_ms += delta_ms
+                                timing_recorder.add_image_analysis_ms(delta_ms)
+                                image_start = None
+                        elif isinstance(progress, FullCompactProgress):
+                            if progress.phase == "started":
+                                compaction_start = timing_recorder.now()
+                            elif compaction_start is not None:
+                                delta_ms = timing_recorder.elapsed_ms(compaction_start)
+                                phase_compaction_ms += delta_ms
+                                timing_recorder.add_compaction_ms(delta_ms)
+                                compaction_start = None
+                        yield progress
+            finally:
+                if image_start is not None:
+                    delta_ms = timing_recorder.elapsed_ms(image_start)
+                    phase_image_ms += delta_ms
+                    timing_recorder.add_image_analysis_ms(delta_ms)
+                if compaction_start is not None:
+                    delta_ms = timing_recorder.elapsed_ms(compaction_start)
+                    phase_compaction_ms += delta_ms
+                    timing_recorder.add_compaction_ms(delta_ms)
+                timing_recorder.add_prepare_ms(
+                    max(
+                        0,
+                        timing_recorder.elapsed_ms(prepare_start)
+                        - phase_image_ms
+                        - phase_compaction_ms,
+                    )
+                )
             registry = turn_context.registry
             subagent_events = SubagentEventChannel()
             executor = ToolExecutor(
@@ -828,6 +1046,7 @@ class AgentRuntime:
                     if bindings.compaction_policy is not None
                     else DEFAULT_CONTEXT_HARD_LIMIT_PERCENT
                 ),
+                timing_recorder=timing_recorder,
             )
             terminal = False
             engine_events = await turn_stack.enter_async_context(
@@ -852,11 +1071,7 @@ class AgentRuntime:
                         code="cancelled",
                         message="Conversation run interrupted.",
                     )
-                    await self._store.transition_run(
-                        run.run_id,
-                        expected=(AgentRunStatus.RUNNING,),
-                        status=AgentRunStatus.CANCELLED,
-                    )
+                    await persist_cancelled((AgentRunStatus.RUNNING,))
                     terminal_event = cancelled
                     terminal = True
                     break
@@ -875,11 +1090,7 @@ class AgentRuntime:
                         code="cancelled",
                         message="Conversation run interrupted.",
                     )
-                    await self._store.transition_run(
-                        run.run_id,
-                        expected=(AgentRunStatus.RUNNING,),
-                        status=AgentRunStatus.CANCELLED,
-                    )
+                    await persist_cancelled((AgentRunStatus.RUNNING,))
                     terminal_event = cancelled
                     terminal = True
                     break
@@ -894,12 +1105,19 @@ class AgentRuntime:
                 finish_status = None
                 finish_error_code = ""
                 finish_error_message = ""
+                event_timing: RunTimingSummary | None = None
                 if isinstance(event, AssistantFinal):
                     finish_status = AgentRunStatus.COMPLETED
+                    event_timing = snapshot_timing(terminal_state=True)
                 elif isinstance(event, ExecutionError):
                     finish_status = AgentRunStatus.FAILED
                     finish_error_code = event.code
                     finish_error_message = event.message
+                    event_timing = snapshot_timing(terminal_state=True)
+                elif isinstance(event, AskRequested):
+                    event_timing = snapshot_timing(terminal_state=False)
+                if isinstance(event, (AssistantFinal, ExecutionError, AskRequested)):
+                    execution_finished.set()
                 await self._events.persist(
                     run,
                     event,
@@ -912,7 +1130,9 @@ class AgentRuntime:
                         if isinstance(event, AskRequested)
                         else ""
                     ),
+                    timing_summary=event_timing,
                 )
+                commit_timing(event_timing)
                 if isinstance(event, ToolResultEvent):
                     await turn_context.record_tool_result(event.result)
                 if isinstance(event, AskRequested):
@@ -937,27 +1157,10 @@ class AgentRuntime:
                     message="Conversation run interrupted.",
                 )
                 with suppress(ConcurrentWriteError):
-                    await self._store.transition_run(
-                        run.run_id,
-                        expected=(AgentRunStatus.PENDING, AgentRunStatus.RUNNING),
-                        status=AgentRunStatus.CANCELLED,
-                    )
+                    await persist_cancelled((AgentRunStatus.PENDING, AgentRunStatus.RUNNING))
                 terminal_event = cancelled
             elif renewal_lost.is_set():
-                error = ExecutionError(
-                    code="run_lease_lost",
-                    message="Agent run coordination was lost.",
-                )
-                with suppress(ConcurrentWriteError):
-                    await self._events.persist(
-                        run,
-                        error,
-                        ToolSet(),
-                        finish_status=AgentRunStatus.FAILED,
-                        error_code=error.code,
-                        error_message=error.message,
-                    )
-                terminal_event = error
+                terminal_event = await persist_lease_lost()
             else:
                 raise
         except (
@@ -988,16 +1191,44 @@ class AgentRuntime:
                     model_failure_http_status(exc),
                     safe_exception_chain(exc),
                 )
-            with suppress(ConcurrentWriteError):
-                await self._events.persist(
-                    run,
-                    error,
-                    ToolSet(),
-                    finish_status=AgentRunStatus.FAILED,
-                    error_code=error.code,
-                    error_message=error.message,
+            execution_finished.set()
+            await close_engine_events()
+            if cancel_requested.is_set():
+                logger.warning(
+                    "Agent turn teardown raised during cancellation run_id=%s exception_type=%s",
+                    run.run_id,
+                    type(exc).__name__,
                 )
-            terminal_event = error
+                cancelled = ExecutionError(
+                    code="cancelled",
+                    message="Conversation run interrupted.",
+                )
+                with suppress(ConcurrentWriteError):
+                    await persist_cancelled((AgentRunStatus.PENDING, AgentRunStatus.RUNNING))
+                terminal_event = cancelled
+            elif renewal_lost.is_set():
+                logger.warning(
+                    "Agent turn teardown raised during lease loss run_id=%s exception_type=%s",
+                    run.run_id,
+                    type(exc).__name__,
+                )
+                terminal_event = await persist_lease_lost()
+            else:
+                failed_timing = snapshot_timing(terminal_state=True)
+                with suppress(ConcurrentWriteError):
+                    await finish_before_cancelling(
+                        self._events.persist(
+                            run,
+                            error,
+                            ToolSet(),
+                            finish_status=AgentRunStatus.FAILED,
+                            error_code=error.code,
+                            error_message=error.message,
+                            timing_summary=failed_timing,
+                        )
+                    )
+                    commit_timing(failed_timing)
+                terminal_event = error
         except (ConcurrentRunError, ConcurrentWriteError):
             terminal_event = ExecutionError(
                 code="",
@@ -1006,17 +1237,45 @@ class AgentRuntime:
         except (AskExpiredError, AskNotPendingError):
             raise
         except Exception as exc:
-            error = internal_error("Agent turn failed.", log=logger)
-            with suppress(ConcurrentWriteError):
-                await self._events.persist(
-                    run,
-                    error,
-                    ToolSet(),
-                    finish_status=AgentRunStatus.FAILED,
-                    error_code=error.code,
-                    error_message=type(exc).__name__,
+            execution_finished.set()
+            await close_engine_events()
+            if cancel_requested.is_set():
+                logger.warning(
+                    "Agent turn teardown raised during cancellation run_id=%s exception_type=%s",
+                    run.run_id,
+                    type(exc).__name__,
                 )
-            terminal_event = error
+                cancelled = ExecutionError(
+                    code="cancelled",
+                    message="Conversation run interrupted.",
+                )
+                with suppress(ConcurrentWriteError):
+                    await persist_cancelled((AgentRunStatus.PENDING, AgentRunStatus.RUNNING))
+                terminal_event = cancelled
+            elif renewal_lost.is_set():
+                logger.warning(
+                    "Agent turn teardown raised during lease loss run_id=%s exception_type=%s",
+                    run.run_id,
+                    type(exc).__name__,
+                )
+                terminal_event = await persist_lease_lost()
+            else:
+                error = internal_error("Agent turn failed.", log=logger)
+                unexpected_timing = snapshot_timing(terminal_state=True)
+                with suppress(ConcurrentWriteError):
+                    await finish_before_cancelling(
+                        self._events.persist(
+                            run,
+                            error,
+                            ToolSet(),
+                            finish_status=AgentRunStatus.FAILED,
+                            error_code=error.code,
+                            error_message=type(exc).__name__,
+                            timing_summary=unexpected_timing,
+                        )
+                    )
+                    commit_timing(unexpected_timing)
+                terminal_event = error
         finally:
             # Keep lease tasks alive until resources close, but ownership loss must
             # not cancel cleanup and discard an already persisted terminal result.
@@ -1027,14 +1286,15 @@ class AgentRuntime:
 
     async def _start_admitted_run(
         self, run: AgentRun, expected: Sequence[AgentRunStatus], active_run_id: str | None
-    ) -> None:
-        await self._store.transition_run(
+    ) -> AgentRun:
+        started_run = await self._store.transition_run(
             run.run_id,
             expected=expected,
             status=AgentRunStatus.RUNNING,
             expected_active_run_id=active_run_id,
         )
         await self._store.reconcile_subagent_runs(run.conversation_id)
+        return started_run
 
     async def _validate_ask_answer(
         self,
@@ -1103,6 +1363,7 @@ class AgentRuntime:
         *,
         acquired_at: float,
         execution_finished: asyncio.Event,
+        initial_ttl: float | None = None,
     ) -> asyncio.Task[None] | None:
         return start_renewal(
             self._run_lease,
@@ -1111,6 +1372,7 @@ class AgentRuntime:
             owner_task,
             acquired_at=acquired_at,
             execution_finished=execution_finished,
+            initial_ttl=initial_ttl,
             log=logger,
         )
 

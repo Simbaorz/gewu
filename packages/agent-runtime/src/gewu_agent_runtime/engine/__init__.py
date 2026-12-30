@@ -13,6 +13,7 @@ from gewu_agent_runtime.engine.events import (
     ToolResultEvent,
     ToolUse,
 )
+from gewu_agent_runtime.engine.timing import RunTimingRecorder
 
 __all__ = [
     "AgentEngine",
@@ -24,6 +25,7 @@ __all__ = [
     "ExecutionError",
     "ExecutionRequest",
     "FullCompactProgress",
+    "RunTimingRecorder",
     "ToolResultEvent",
     "ToolUse",
 ]

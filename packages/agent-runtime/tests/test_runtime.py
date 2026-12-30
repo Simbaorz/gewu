@@ -37,6 +37,7 @@ from gewu_agent_runtime.domain import (
     ConversationStatus,
     MessageKind,
     NewConversationMessage,
+    RunTimingSummary,
 )
 from gewu_agent_runtime.engine import (
     AskRequested,
@@ -218,6 +219,7 @@ class OwnershipLostOnTerminalCommitStore(InMemoryRuntimeStore):
         finish_status: AgentRunStatus | None = None,
         error_code: str = "",
         error_message: str = "",
+        timing_summary: RunTimingSummary | None = None,
     ) -> tuple[ConversationMessage, ...] | None:
         if finish_status is not None:
             self.terminal_commit_attempts += 1
@@ -234,6 +236,7 @@ class OwnershipLostOnTerminalCommitStore(InMemoryRuntimeStore):
             finish_status=finish_status,
             error_code=error_code,
             error_message=error_message,
+            timing_summary=timing_summary,
         )
 
 

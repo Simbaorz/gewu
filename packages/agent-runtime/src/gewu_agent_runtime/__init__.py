@@ -6,7 +6,12 @@ from gewu_agent_runtime.attachment_cleanup import (
     AttachmentObjectStore,
 )
 from gewu_agent_runtime.context_tokens import initialize_context_token_encodings
-from gewu_agent_runtime.domain import AgentRun, Conversation, ConversationMessage
+from gewu_agent_runtime.domain import (
+    AgentRun,
+    Conversation,
+    ConversationMessage,
+    RunTimingSummary,
+)
 from gewu_agent_runtime.identity import PrincipalRef, PrincipalType
 from gewu_agent_runtime.invocation import InvocationTarget, InvocationTargetKind
 from gewu_agent_runtime.media import (
@@ -57,6 +62,7 @@ __all__ = [
     "PreparedImageAnalysis",
     "RuntimeConversationSnapshot",
     "RuntimeCompactionBoundary",
+    "RunTimingSummary",
     "SafeExecutionError",
     "TurnBindings",
     "TurnBindingsFactory",

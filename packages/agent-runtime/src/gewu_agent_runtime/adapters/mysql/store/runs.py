@@ -13,8 +13,10 @@ from gewu_agent_runtime.adapters.mysql.mappers import (
     conversation_from_row,
     conversation_row,
     message_from_row,
+    parse_timing_summary,
     run_from_row,
     run_row,
+    utc,
     validate_idempotent_run,
 )
 from gewu_agent_runtime.adapters.mysql.schema import (
@@ -24,7 +26,7 @@ from gewu_agent_runtime.adapters.mysql.schema import (
 )
 from gewu_agent_runtime.adapters.mysql.store.base import SqlAlchemyStoreBase
 from gewu_agent_runtime.adapters.mysql.transactions import committed_session
-from gewu_agent_runtime.domain import AgentRun, AgentRunStatus, Conversation
+from gewu_agent_runtime.domain import AgentRun, AgentRunStatus, Conversation, RunTimingSummary
 from gewu_agent_runtime.persistence.errors import ConcurrentWriteError, EntityNotFoundError
 from gewu_agent_runtime.persistence.subagents import validate_child_run
 from gewu_core.errors import CommitOutcomeUnknownError
@@ -201,10 +203,11 @@ class SqlAlchemyRunStoreMixin(SqlAlchemyStoreBase):
             return run_from_row(row) if row is not None else None
 
     async def get_runs(self, run_ids: Sequence[str]) -> dict[str, AgentRun]:
-        if not run_ids:
+        unique_ids = tuple(dict.fromkeys(run_id for run_id in run_ids if run_id))
+        if not unique_ids:
             return {}
         async with self._sessions() as session:
-            rows = await session.scalars(select(AgentRunRow).where(AgentRunRow.id.in_(run_ids)))
+            rows = await session.scalars(select(AgentRunRow).where(AgentRunRow.id.in_(unique_ids)))
             return {row.id: run_from_row(row) for row in rows}
 
     async def get_latest_run(self, conversation_id: str) -> AgentRun | None:
@@ -227,6 +230,7 @@ class SqlAlchemyRunStoreMixin(SqlAlchemyStoreBase):
         error_message: str = "",
         expected_active_run_id: str | None = None,
         model_snapshot: dict[str, Any] | None = None,
+        timing_summary: RunTimingSummary | None = None,
     ) -> AgentRun:
         async with self._sessions() as session, session.begin():
             conversation_id = await session.scalar(
@@ -247,6 +251,13 @@ class SqlAlchemyRunStoreMixin(SqlAlchemyStoreBase):
             current_status = AgentRunStatus(row.status)
             if current_status not in expected:
                 raise ConcurrentWriteError("Run status changed.")
+            is_cancelled_timing_backfill = (
+                current_status is AgentRunStatus.CANCELLED and status is AgentRunStatus.CANCELLED
+            )
+            if is_cancelled_timing_backfill and (
+                timing_summary is None or row.timing_summary is not None
+            ):
+                raise ConcurrentWriteError("Run status changed.")
             conversation_changed = False
             if status is AgentRunStatus.RUNNING:
                 if conversation.active_run_id != expected_active_run_id:
@@ -259,6 +270,19 @@ class SqlAlchemyRunStoreMixin(SqlAlchemyStoreBase):
                 conversation.active_run_id = None
                 conversation_changed = True
             now = utc_now()
+            if is_cancelled_timing_backfill:
+                assert timing_summary is not None
+                effective_finished_at = utc(row.finished_at) or now
+                finalized = timing_summary.with_wall_ms(
+                    started_at=utc(row.started_at),
+                    finished_at=effective_finished_at,
+                )
+                row.finished_at = effective_finished_at
+                row.duration_ms = finalized.duration_ms
+                row.timing_summary = finalized.model_dump(mode="json")
+                row.updated_at = now
+                await session.flush()
+                return run_from_row(row)
             row.status = status.value
             if model_snapshot is not None:
                 row.model_snapshot = model_snapshot
@@ -266,12 +290,29 @@ class SqlAlchemyRunStoreMixin(SqlAlchemyStoreBase):
             row.error_message = error_message
             if row.started_at is None and status is AgentRunStatus.RUNNING:
                 row.started_at = now
-            row.finished_at = (
-                now
-                if status
-                in {AgentRunStatus.COMPLETED, AgentRunStatus.FAILED, AgentRunStatus.CANCELLED}
-                else None
-            )
+            is_terminal = status in {
+                AgentRunStatus.COMPLETED,
+                AgentRunStatus.FAILED,
+                AgentRunStatus.CANCELLED,
+            }
+            row.finished_at = now if is_terminal else None
+            if timing_summary is not None:
+                row.duration_ms = timing_summary.duration_ms
+                row.timing_summary = timing_summary.model_dump(mode="json")
+            elif (
+                current_status is AgentRunStatus.WAITING_INPUT and status is AgentRunStatus.RUNNING
+            ):
+                row.duration_ms = None
+                row.timing_summary = None
+            elif current_status is AgentRunStatus.WAITING_INPUT and is_terminal:
+                existing_timing = parse_timing_summary(row.id, row.timing_summary)
+                if existing_timing is not None:
+                    finalized = existing_timing.with_wall_ms(
+                        started_at=utc(row.started_at),
+                        finished_at=now,
+                    )
+                    row.duration_ms = finalized.duration_ms
+                    row.timing_summary = finalized.model_dump(mode="json")
             row.updated_at = now
             if conversation_changed:
                 conversation.updated_at = now

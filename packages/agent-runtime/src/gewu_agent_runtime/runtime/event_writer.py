@@ -18,6 +18,7 @@ from gewu_agent_runtime.domain import (
     MessageKind,
     NewConversationMessage,
     ProtectedMessageBody,
+    RunTimingSummary,
 )
 from gewu_agent_runtime.engine import (
     AgentEvent,
@@ -56,6 +57,7 @@ class RuntimeEventWriter:
         error_code: str = "",
         error_message: str = "",
         ask_scene_asset_key: str = "",
+        timing_summary: RunTimingSummary | None = None,
     ) -> ConversationMessage | None:
         message: NewConversationMessage | None = None
         additional_messages: tuple[NewConversationMessage, ...] = ()
@@ -151,6 +153,7 @@ class RuntimeEventWriter:
                 run.run_id,
                 state=state,
                 message=message,
+                timing_summary=timing_summary,
             )
             if committed is None:
                 raise ConcurrentWriteError("Run or Pending Ask state changed before suspension.")
@@ -179,6 +182,7 @@ class RuntimeEventWriter:
                 finish_status=finish_status,
                 error_code=error_code,
                 error_message=error_message,
+                timing_summary=timing_summary,
             )
             if persisted_messages is None:
                 raise ConcurrentWriteError("Run ownership was lost before message persistence.")

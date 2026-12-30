@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from gewu_agent_runtime.domain import ConversationMessage, FileStateCache, MessageKind
 from gewu_agent_runtime.invocation import input_content_with_subagent_selection
@@ -24,12 +26,51 @@ COMPACTABLE_TOOL_RESULT_NAMES = frozenset(
         "write",
     }
 )
+DEFAULT_MICRO_COMPACT_EXCLUDED_TOOL_NAMES = frozenset(
+    {
+        "ask_user",
+        "skill",
+        "delegate_agent",
+    }
+)
 CLEARED_TOOL_RESULT_CONTENT = "[Old tool result content cleared]"
 CLEARED_TOOL_RESULT_PAYLOAD = {
     "cleared": True,
     "message": CLEARED_TOOL_RESULT_CONTENT,
 }
 DEFAULT_KEEP_RECENT_TOOL_RESULTS = 5
+
+
+class MicroCompactPolicy(BaseModel):
+    """Per-turn Micro Compact rules for clearing older tool results."""
+
+    model_config = ConfigDict(frozen=True)
+
+    keep_recent_tool_results: int = Field(default=DEFAULT_KEEP_RECENT_TOOL_RESULTS, ge=0)
+    tool_mode: Literal["all", "selected"] = "all"
+    tool_names: frozenset[str] = frozenset()
+    excluded_tool_names: frozenset[str] = DEFAULT_MICRO_COMPACT_EXCLUDED_TOOL_NAMES
+
+    @field_validator("tool_names", "excluded_tool_names", mode="before")
+    @classmethod
+    def _normalize_tool_name_set(cls, value: object) -> object:
+        if isinstance(value, (set, frozenset, list, tuple)):
+            return frozenset(
+                stripped
+                for item in value
+                if isinstance(item, str) and (stripped := item.strip())
+            )
+        return value
+
+    def is_compactable_tool(self, tool_name: str) -> bool:
+        normalized = tool_name.strip()
+        if not normalized:
+            return False
+        if self.tool_mode == "selected":
+            return normalized in self.tool_names
+        return normalized not in self.excluded_tool_names
+
+
 DEFAULT_HISTORY_PAGE_SIZE = 500
 LEGACY_TRUNCATED_READ_MARKER = "...(truncated at "
 INTERRUPTED_TOOL_RESULT_CONTENT = json.dumps(
@@ -65,6 +106,7 @@ class ConversationContextBuilder:
         current_input_message: Message | None = None,
         include_required_skill: bool = True,
         active_scene_context_id: str | None = None,
+        micro_compact_policy: MicroCompactPolicy | None = None,
     ) -> list[Message]:
         compaction = await self._store.get_latest_compaction(conversation_id)
         boundary = compaction.through_sequence if compaction is not None else 0
@@ -72,9 +114,15 @@ class ConversationContextBuilder:
             conversation_id,
             after_sequence=boundary,
         )
+        keep_recent = (
+            micro_compact_policy.keep_recent_tool_results
+            if micro_compact_policy is not None
+            else self.keep_recent_tool_results
+        )
         compacted = self.compact_history_messages(
             persisted,
-            keep_recent_tool_results=self.keep_recent_tool_results,
+            keep_recent_tool_results=keep_recent,
+            micro_compact_policy=micro_compact_policy,
         )
         self.reconcile_file_state(compacted, file_state_cache)
         return self.build_messages(
@@ -251,6 +299,7 @@ class ConversationContextBuilder:
         messages: Sequence[ConversationMessage],
         *,
         keep_recent_tool_results: int = DEFAULT_KEEP_RECENT_TOOL_RESULTS,
+        micro_compact_policy: MicroCompactPolicy | None = None,
     ) -> Sequence[ConversationMessage]:
         """Replace older low-value Tool results in only the model projection."""
 
@@ -258,7 +307,7 @@ class ConversationContextBuilder:
         eligible_indexes = [
             index
             for index, message in enumerate(messages)
-            if cls._is_compactable_tool_result(message)
+            if cls._is_compactable_tool_result(message, micro_compact_policy=micro_compact_policy)
         ]
         if not eligible_indexes:
             return messages
@@ -286,19 +335,32 @@ class ConversationContextBuilder:
     def compactable_tool_result_count(
         cls,
         messages: Sequence[ConversationMessage],
+        *,
+        micro_compact_policy: MicroCompactPolicy | None = None,
     ) -> int:
         """Count successful low-value Tool results eligible for Micro Compact."""
 
-        return sum(cls._is_compactable_tool_result(message) for message in messages)
+        return sum(
+            cls._is_compactable_tool_result(message, micro_compact_policy=micro_compact_policy)
+            for message in messages
+        )
 
     @staticmethod
-    def _is_compactable_tool_result(message: ConversationMessage) -> bool:
+    def _is_compactable_tool_result(
+        message: ConversationMessage,
+        *,
+        micro_compact_policy: MicroCompactPolicy | None = None,
+    ) -> bool:
         if message.kind is not MessageKind.TOOL_RESULT:
             return False
         if message.payload.get("is_error") is True:  # noqa
             return False
         tool_name = message.payload.get("tool_name")
-        return isinstance(tool_name, str) and tool_name in COMPACTABLE_TOOL_RESULT_NAMES
+        if not isinstance(tool_name, str):
+            return False
+        if micro_compact_policy is not None:
+            return micro_compact_policy.is_compactable_tool(tool_name)
+        return tool_name in COMPACTABLE_TOOL_RESULT_NAMES
 
     @classmethod
     def convert_messages(
