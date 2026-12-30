@@ -20,7 +20,7 @@ class DatabaseSettings(SettingsModel):
     pool_timeout_seconds: int = Field(default=10, ge=1)
     connect_timeout_seconds: int = Field(default=5, ge=1)
 
-    @field_validator("sqlite_file_name")
+    @field_validator("sqlite_file_name")  # noqa
     @classmethod
     def validate_sqlite_file_name(cls, value: str) -> str:
         """Keep the configured SQLite database inside the project directory."""

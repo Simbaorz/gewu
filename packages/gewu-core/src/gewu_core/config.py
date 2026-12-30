@@ -103,7 +103,7 @@ class ApolloBootstrapSettings(BootstrapSettings):
         alias="APOLLO_STARTUP_POLICY",
     )
 
-    @field_validator("apollo_namespaces", mode="before")
+    @field_validator("apollo_namespaces", mode="before")  # noqa
     @classmethod
     def parse_apollo_namespaces(cls, value: object) -> object:
         """Accept comma-separated environment values as an ordered namespace list."""

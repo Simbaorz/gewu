@@ -18,6 +18,10 @@ class RunLease(Protocol):
     """Coordinate at most one active run for each conversation."""
 
     @property
+    def ttl_seconds(self) -> float | None:
+        """Return confirmed ownership lifetime, or None for non-expiring ownership."""
+
+    @property
     def monitor_interval_seconds(self) -> float | None:
         """Return the cancellation and ownership polling interval."""
 

@@ -8,10 +8,9 @@ import logging
 import os
 import queue
 import threading
-from collections.abc import Mapping
 from logging.config import dictConfig
 from logging.handlers import QueueHandler, QueueListener
-from typing import Any, Protocol, cast
+from typing import Protocol, cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -60,7 +59,7 @@ class _DeferredQueueHandler(QueueHandler):
         self._dropped_pending_notice = 0
 
     def prepare(self, record: logging.LogRecord) -> logging.LogRecord:
-        prepared = _sanitize_log_record(copy.copy(record))
+        prepared = copy.copy(record)
         prepared._gewu_log_sinks = self.sinks  # type: ignore[attr-defined]
         return prepared
 
@@ -145,13 +144,11 @@ class _LoggingRuntime:
 
 _RUNTIME_LOCK = threading.RLock()
 _RUNTIME: _LoggingRuntime | None = None
-_UPSTREAM_LOG_RECORD_FACTORY = logging.getLogRecordFactory()
 
 
 def init_logging(level: str = "INFO") -> None:
     """Initialize synchronous logging for the bootstrap phase."""
 
-    _install_safe_log_record_factory()
     shutdown_logging()
     normalized_level = _normalize_level(level)
     dictConfig(
@@ -179,7 +176,6 @@ def init_logging(level: str = "INFO") -> None:
 def configure_logging(conf: LogLevelConfig) -> None:
     """Move configured process logging onto one bounded listener thread."""
 
-    _install_safe_log_record_factory()
     normalized_level = _normalize_level(conf.level)
     capacity = max(1, conf.queue_capacity)
     with _RUNTIME_LOCK:
@@ -281,41 +277,6 @@ def _default_stream_handler(level: str) -> logging.StreamHandler:
         )
     )
     return handler
-
-
-def _sanitize_log_arguments(
-    values: tuple[object, ...] | Mapping[str, object] | None,
-) -> tuple[object, ...] | dict[str, object] | None:
-    if values is None:
-        return None
-    if isinstance(values, Mapping):
-        return {key: _sanitize_log_value(value) for key, value in values.items()}
-    return tuple(_sanitize_log_value(value) for value in values)
-
-
-def _sanitize_log_value(value: object) -> object:
-    if isinstance(value, BaseException):
-        return f"<{type(value).__name__}>"
-    return value
-
-
-def _sanitize_log_record(record: logging.LogRecord) -> logging.LogRecord:
-    record.msg = _sanitize_log_value(record.msg)
-    record.args = _sanitize_log_arguments(record.args)
-    return record
-
-
-def _safe_log_record_factory(*args: Any, **kwargs: Any) -> logging.LogRecord:
-    return _sanitize_log_record(_UPSTREAM_LOG_RECORD_FACTORY(*args, **kwargs))
-
-
-def _install_safe_log_record_factory() -> None:
-    global _UPSTREAM_LOG_RECORD_FACTORY
-    current = logging.getLogRecordFactory()
-    if current is _safe_log_record_factory:
-        return
-    _UPSTREAM_LOG_RECORD_FACTORY = current
-    logging.setLogRecordFactory(_safe_log_record_factory)
 
 
 def _normalize_level(level: str) -> str:

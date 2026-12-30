@@ -93,7 +93,7 @@ class BoundedFileResponse(FileResponse):
         self,
         send: Send,
         send_header_only: bool,
-        send_pathsend: bool,
+        send_pathsend: bool,  # noqa
     ) -> None:
         del send_pathsend
         await send(
@@ -194,7 +194,7 @@ class BoundedFileResponse(FileResponse):
             wait_on_cancel=True,
         )
 
-    async def _read_file(self, file: BinaryIO, size: int) -> bytes:
+    async def _read_file(self, file: BinaryIO, size: int) -> bytes:  # noqa
         return await run_file_task(
             file.read,
             size,
@@ -202,7 +202,7 @@ class BoundedFileResponse(FileResponse):
             wait_on_cancel=True,
         )
 
-    async def _seek_file(self, file: BinaryIO, offset: int) -> None:
+    async def _seek_file(self, file: BinaryIO, offset: int) -> None:  # noqa
         await run_file_task(
             file.seek,
             offset,
@@ -210,7 +210,7 @@ class BoundedFileResponse(FileResponse):
             wait_on_cancel=True,
         )
 
-    async def _close_file(self, file: BinaryIO) -> None:
+    async def _close_file(self, file: BinaryIO) -> None:  # noqa
         await run_file_task(
             file.close,
             lane=FileTaskLane.INTERACTIVE,

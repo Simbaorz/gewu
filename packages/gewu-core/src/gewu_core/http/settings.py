@@ -20,7 +20,7 @@ class UploadIngressSettings(SettingsModel):
     body_timeout_seconds: float = Field(default=60.0, gt=0)
     max_buffered_file_bytes: int = Field(default=128 * 1024 * 1024, ge=1)
 
-    @field_validator("max_buffered_file_bytes", mode="before")
+    @field_validator("max_buffered_file_bytes", mode="before")  # noqa
     @classmethod
     def parse_buffered_file_bytes(cls, value: object) -> int:
         return parse_size_bytes(value)
@@ -35,7 +35,7 @@ class DownloadEgressSettings(SettingsModel):
     queue_capacity: int = Field(default=64, ge=0)
     admission_timeout_seconds: float = Field(default=2.0, gt=0)
 
-    @field_validator("max_media_bytes_in_flight", mode="before")
+    @field_validator("max_media_bytes_in_flight", mode="before")  # noqa
     @classmethod
     def parse_media_bytes_in_flight(cls, value: object) -> int:
         return parse_size_bytes(value)

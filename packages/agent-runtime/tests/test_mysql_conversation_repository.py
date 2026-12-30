@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import Select
+from sqlalchemy import Select, event
 from sqlalchemy.dialects import mysql, sqlite
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from gewu_agent_runtime.adapters.mysql import SqlAlchemyRuntimeStore, create_schema
-from gewu_agent_runtime.adapters.mysql.models import (
+from gewu_agent_runtime.adapters.mysql.schema import (
     ConversationCompactionRow,
     ConversationMessageRow,
     ConversationRow,
+    ConversationStateRow,
 )
 from gewu_agent_runtime.domain import (
     AgentRun,
@@ -29,6 +31,7 @@ from gewu_agent_runtime.domain import (
 from gewu_agent_runtime.identity import PrincipalRef, PrincipalType
 from gewu_agent_runtime.llm import MessageRole
 from gewu_agent_runtime.persistence import ConcurrentWriteError
+from gewu_agent_runtime.runtime import AgentRuntime
 from gewu_core.secrets import JsonSecretCipher
 from gewu_core.time import utc_now
 
@@ -70,6 +73,101 @@ async def _claim_run(
     )
 
 
+@pytest.mark.parametrize("delete", [False, True])
+@pytest.mark.parametrize("kinds", [("FILE",), ("FILE", "SKILL"), ("FILE", "file")])
+async def test_compaction_uses_database_collation_for_state_lookup(
+    delete: bool, kinds: tuple[str, ...], monkeypatch: pytest.MonkeyPatch, locking_sql: list[str]
+) -> None:
+    monkeypatch.setattr(ConversationStateRow.__table__.c.state_kind.type, "collation", "NOCASE")
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        await create_schema(engine)
+        store = SqlAlchemyRuntimeStore(async_sessionmaker(engine, expire_on_commit=False))
+        await store.create_conversation(Conversation(conversation_id="c1", owner=_owner()))
+        await _claim_run(store, "c1", "run-1")
+        stored_kinds = [kind.lower() for kind in kinds]
+        for kind in dict.fromkeys(stored_kinds):
+            await store.save_state(
+                ConversationState(
+                    conversation_id="c1", kind=kind, revision=1, payload={"old": True}
+                ),
+                expected_revision=0,
+            )
+        compaction = ConversationCompaction(
+            compaction_id="compact-1",
+            conversation_id="c1",
+            generation=1,
+            through_sequence=1,
+            model_ref="llm-1",
+            model_name="model-1",
+            context_window=32_768,
+            summary="summary",
+            pre_compaction_tokens=24_000,
+            post_compaction_tokens=12_000,
+        )
+        commit = ConversationCompactionCommit(
+            compaction=compaction,
+            state_payloads={} if delete else {kind: {"new": True} for kind in kinds},
+            delete_state_kinds=kinds if delete else (),
+        )
+
+        locking_sql.clear()
+        assert await store.commit_compaction_for_run(commit, "run-1")
+        state_reads = [sql for sql in locking_sql if "FROM agent_conversation_state" in sql]
+        assert len(state_reads) == 1
+        assert state_reads[0].endswith("FOR UPDATE")
+        for kind in dict.fromkeys(stored_kinds):
+            state = await store.get_state("c1", kind)
+            if delete:
+                assert state is None
+            else:
+                assert state is not None
+                assert state.revision == 1 + stored_kinds.count(kind)
+                assert state.payload == {"new": True}
+    finally:
+        await engine.dispose()
+
+
+@pytest.fixture
+def locking_sql() -> Iterator[list[str]]:
+    statements: list[str] = []
+
+    def record(_connection, statement, _multiparams, _params, _execution_options):
+        if isinstance(statement, Select):
+            statements.append(str(statement.compile(dialect=mysql.dialect())))
+
+    event.listen(Engine, "before_execute", record)
+    yield statements
+    event.remove(Engine, "before_execute", record)
+
+
+async def test_expired_ask_cleanup_batches_run_lookup(sql_store, locking_sql):
+    for index in range(2):
+        conversation_id, run_id = f"c{index}", f"r{index}"
+        await sql_store.create_conversation(
+            Conversation(conversation_id=conversation_id, owner=_owner())
+        )
+        await _claim_run(sql_store, conversation_id, run_id)
+        await sql_store.transition_run(
+            run_id, expected=(AgentRunStatus.RUNNING,), status=AgentRunStatus.WAITING_INPUT
+        )
+        await sql_store.save_state(
+            ConversationState(
+                conversation_id=conversation_id,
+                kind="pending_ask",
+                revision=1,
+                payload={"run_id": run_id, "tool_call_id": f"ask{index}"},
+                expires_at=utc_now() - timedelta(seconds=1),
+            ),
+            expected_revision=0,
+        )
+    locking_sql.clear()
+    assert await AgentRuntime(store=sql_store).cleanup_expired_pending_asks() == 2
+    assert len(locking_sql) == 8
+    assert "agent_run.id IN" in locking_sql[1]
+    assert all(sql.endswith("FOR UPDATE") for sql in locking_sql[2:])
+
+
 def test_conversation_message_content_uses_mysql_longtext() -> None:
     """Keep long model output portable while avoiding MySQL TEXT overflow."""
     content_type = ConversationMessageRow.__table__.c.content.type
@@ -87,7 +185,7 @@ def test_conversation_compaction_summary_uses_mysql_longtext() -> None:
 
 
 async def test_compaction_commit_atomically_advances_boundary_and_agent_states(
-    sql_store: SqlAlchemyRuntimeStore,
+    sql_store: SqlAlchemyRuntimeStore, locking_sql: list[str]
 ) -> None:
     """Fence one summary, boundary pointer, states and messages by the active Run."""
     await sql_store.create_conversation(Conversation(conversation_id="c1", owner=_owner()))
@@ -106,6 +204,7 @@ async def test_compaction_commit_atomically_advances_boundary_and_agent_states(
         post_compaction_tokens=12_000,
     )
 
+    locking_sql.clear()
     committed = await sql_store.commit_compaction_for_run(
         ConversationCompactionCommit(
             compaction=compaction,
@@ -136,6 +235,9 @@ async def test_compaction_commit_atomically_advances_boundary_and_agent_states(
         ),
         "run-1",
     )
+    assert len(locking_sql) == 3
+    assert "agent_conversation_state.state_kind IN" in locking_sql[-1]
+    assert locking_sql[-1].endswith("FOR UPDATE")
     conversation = await sql_store.get_conversation("c1")
 
     assert committed is True

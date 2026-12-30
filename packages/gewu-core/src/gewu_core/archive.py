@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import shutil
 import stat
 import tempfile
 import zipfile
@@ -193,6 +192,9 @@ def extracted_package(
         )
 
 
+ALLOWED_ZIP_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
+
+
 def extract_zip_package(
     archive: zipfile.ZipFile,
     destination: Path,
@@ -209,7 +211,8 @@ def extract_zip_package(
     )
     if total_path_bytes > MAX_ZIP_TOTAL_PATH_BYTES:
         raise ArchiveLimitExceededError("paths exceed the configured limit.")
-    total_size = 0
+    declared_total_size = 0
+    actual_total_size = 0
     for member in members:
         relative_path = safe_zip_member_path(member)
         if relative_path is None:
@@ -220,9 +223,17 @@ def extract_zip_package(
         if member.is_dir():
             target_path.mkdir(parents=True, exist_ok=True)
             continue
-        total_size += member.file_size
-        if total_size > max_package_bytes:
+        if member.compress_type not in ALLOWED_ZIP_COMPRESS_TYPES:
+            raise ArchiveValidationError("uses an unsupported zip compression method.")
+        declared_total_size += member.file_size
+        if declared_total_size > max_package_bytes:
             raise ArchiveLimitExceededError(f"content exceeds {max_package_bytes} bytes limit.")
+        if (
+            member.compress_type == zipfile.ZIP_DEFLATED
+            and member.file_size > 0
+            and member.compress_size <= 0
+        ):
+            raise ArchiveLimitExceededError("contains an excessive compression ratio.")
         if (
             member.file_size > 1024 * 1024
             and member.compress_size > 0
@@ -231,8 +242,31 @@ def extract_zip_package(
             raise ArchiveLimitExceededError("contains an excessive compression ratio.")
         try:
             target_path.parent.mkdir(parents=True, exist_ok=True)
+            member_written = 0
             with archive.open(member) as source, target_path.open("wb") as target:
-                shutil.copyfileobj(source, target)
+                while True:
+                    chunk = source.read(65536)
+                    if not chunk:
+                        break
+                    member_written += len(chunk)
+                    actual_total_size += len(chunk)
+                    if actual_total_size > max_package_bytes:
+                        raise ArchiveLimitExceededError(
+                            f"content exceeds {max_package_bytes} bytes limit."
+                        )
+                    if (
+                        member.compress_type == zipfile.ZIP_DEFLATED
+                        and member_written > 0
+                        and member.compress_size <= 0
+                    ):
+                        raise ArchiveLimitExceededError("contains an excessive compression ratio.")
+                    if (
+                        member_written > 1024 * 1024
+                        and member.compress_size > 0
+                        and member_written / member.compress_size > MAX_ZIP_COMPRESSION_RATIO
+                    ):
+                        raise ArchiveLimitExceededError("contains an excessive compression ratio.")
+                    target.write(chunk)
         except OSError as exc:
             if exc.errno == ENAMETOOLONG:
                 raise ArchiveValidationError("contains a file name that is too long.") from exc

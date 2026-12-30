@@ -7,11 +7,13 @@ from gewu_agent_runtime.llm.contracts import (
     ContentPartType,
     Message,
     MessageRole,
+    ModelRequestContext,
     ModelRuntimeConfig,
     ModelStreamChunk,
     ModelTool,
     ModelTracePayload,
     ModelTraceSink,
+    PreparedModelRequest,
     ToolCall,
 )
 from gewu_agent_runtime.llm.errors import (
@@ -39,6 +41,8 @@ __all__ = [
     "ModelRateLimitError",
     "ModelRequestRejectedError",
     "ModelRuntimeConfig",
+    "ModelRequestContext",
+    "PreparedModelRequest",
     "ModelStreamChunk",
     "ModelTimeoutError",
     "ModelTraceSink",

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from gewu_agent_runtime.domain import ConversationMessage, FileStateCache, MessageKind
+from gewu_agent_runtime.invocation import input_content_with_subagent_selection
 from gewu_agent_runtime.llm import ContentPart, ContentPartType, Message, MessageRole, ToolCall
 from gewu_agent_runtime.persistence import RuntimeStore
 
@@ -31,6 +32,11 @@ CLEARED_TOOL_RESULT_PAYLOAD = {
 DEFAULT_KEEP_RECENT_TOOL_RESULTS = 5
 DEFAULT_HISTORY_PAGE_SIZE = 500
 LEGACY_TRUNCATED_READ_MARKER = "...(truncated at "
+INTERRUPTED_TOOL_RESULT_CONTENT = json.dumps(
+    {
+        "error": "Tool execution was interrupted. The result is unavailable and the outcome is unknown. Do not assume success.",
+    }
+)
 
 
 class ConversationContextBuilder:
@@ -57,6 +63,8 @@ class ConversationContextBuilder:
         file_state_cache: FileStateCache | None = None,
         skip_input_run_id: str = "",
         current_input_message: Message | None = None,
+        include_required_skill: bool = True,
+        active_scene_context_id: str | None = None,
     ) -> list[Message]:
         compaction = await self._store.get_latest_compaction(conversation_id)
         boundary = compaction.through_sequence if compaction is not None else 0
@@ -75,6 +83,8 @@ class ConversationContextBuilder:
             history=compacted,
             skip_input_run_id=skip_input_run_id,
             current_input_message=current_input_message,
+            include_required_skill=include_required_skill,
+            active_scene_context_id=active_scene_context_id,
         )
 
     async def _load_history_pages(
@@ -113,18 +123,72 @@ class ConversationContextBuilder:
         history: Sequence[ConversationMessage],
         skip_input_run_id: str = "",
         current_input_message: Message | None = None,
+        include_required_skill: bool = True,
+        active_scene_context_id: str | None = None,
     ) -> list[Message]:
         """Assemble one normalized provider-neutral model request."""
 
         messages: list[Message] = []
+        attached_reminder: tuple[str, str] | None = None
+        if active_scene_context_id is not None:
+            history = [
+                value
+                for value in history
+                if not (
+                    value.kind is MessageKind.META
+                    and (
+                        value.payload.get("attachment_type") == "scene_reminder"
+                        or value.payload.get("skill_source") == "scene"
+                    )
+                    and value.payload.get("scene_context_id") != active_scene_context_id
+                )
+            ]
+            reminder = next(
+                (
+                    value
+                    for value in reversed(history)
+                    if value.kind is MessageKind.META
+                    and value.payload.get("attachment_type") == "scene_reminder"
+                    and value.payload.get("scene_selected") is True
+                ),
+                None,
+            )
+            if reminder is not None:
+                if current_input_message is not None and reminder.run_id == skip_input_run_id:
+                    (current_input_message,) = cls.normalize(
+                        (current_input_message, Message.user(reminder.content))
+                    )
+                    history = [value for value in history if value is not reminder]
+                elif any(
+                    value.kind is MessageKind.INPUT
+                    and value.run_id == reminder.run_id
+                    and value.run_id != skip_input_run_id
+                    and value.payload.get("llm_ignore") is not True
+                    for value in history
+                ):
+                    attached_reminder = (reminder.run_id, reminder.content)
+                    history = [value for value in history if value is not reminder]
         if system_message is not None:
             messages.append(system_message)
+        required = [
+            value
+            for value in history
+            if value.kind is MessageKind.META and value.payload.get("skill_source") == "host"
+        ]
+        if required and include_required_skill:
+            messages.extend(cls.convert_messages(required[-2:]))
+        history = [
+            value
+            for value in history
+            if not (value.kind is MessageKind.META and value.payload.get("skill_source") == "host")
+        ]
         if summary.strip():
             messages.append(Message.user(f"<{SUMMARY_TAG}>\n{summary.strip()}\n</{SUMMARY_TAG}>"))
         messages.extend(
             cls.convert_messages(
                 history,
                 skip_input_run_id=skip_input_run_id,
+                attached_reminder=attached_reminder,
             )
         )
         if current_input_message is not None:
@@ -231,7 +295,7 @@ class ConversationContextBuilder:
     def _is_compactable_tool_result(message: ConversationMessage) -> bool:
         if message.kind is not MessageKind.TOOL_RESULT:
             return False
-        if message.payload.get("is_error") is True:
+        if message.payload.get("is_error") is True:  # noqa
             return False
         tool_name = message.payload.get("tool_name")
         return isinstance(tool_name, str) and tool_name in COMPACTABLE_TOOL_RESULT_NAMES
@@ -242,20 +306,36 @@ class ConversationContextBuilder:
         values: Sequence[ConversationMessage],
         *,
         skip_input_run_id: str = "",
+        attached_reminder: tuple[str, str] | None = None,
     ) -> list[Message]:
         """Convert persisted messages while preserving tool-call structure."""
 
         converted: list[Message] = []
         batch: list[ConversationMessage] = []
         batch_id = ""
+        ordered: list[ConversationMessage] = []
+        pending_input: ConversationMessage | None = None
         for value in values:
+            if pending_input is not None and (
+                value.kind not in {MessageKind.META, MessageKind.IMAGE_ANALYSIS}
+                or value.run_id != pending_input.run_id
+            ):
+                ordered.append(pending_input)
+                pending_input = None
+            if value.kind is MessageKind.INPUT:
+                pending_input = value
+            else:
+                ordered.append(value)
+        if pending_input is not None:
+            ordered.append(pending_input)
+        for value in ordered:
             if (
                 skip_input_run_id
                 and value.kind is MessageKind.INPUT
                 and value.run_id == skip_input_run_id
             ):
                 continue
-            if value.payload.get("llm_ignore") is True:
+            if value.payload.get("llm_ignore") is True:  # noqa
                 continue
             if value.kind is MessageKind.TOOL_USE:
                 response_id = str(value.payload.get("assistant_message_id") or value.message_id)
@@ -274,6 +354,12 @@ class ConversationContextBuilder:
                 batch_id = ""
             message = cls.convert_message(value)
             if message is not None:
+                if (
+                    attached_reminder is not None
+                    and value.kind is MessageKind.INPUT
+                    and value.run_id == attached_reminder[0]
+                ):
+                    (message,) = cls.normalize((message, Message.user(attached_reminder[1])))
                 converted.append(message)
         if batch:
             converted.extend(cls._convert_tool_batch(batch))
@@ -281,7 +367,7 @@ class ConversationContextBuilder:
 
     @classmethod
     def _convert_tool_batch(cls, values: Sequence[ConversationMessage]) -> list[Message]:
-        """Restore one assistant response and place its results before tool-added hints."""
+        """Pair persisted calls with results before tool-added hints in the model projection."""
 
         calls: list[ToolCall] = []
         results: list[Message] = []
@@ -296,16 +382,29 @@ class ConversationContextBuilder:
                 results.append(message)
             else:
                 extra.append(message)
+        # A cancelled run or failed result write may leave a durable call without
+        # its outcome. Repair only the model projection; never execute the tool
+        # again or record a fabricated outcome in the append-only history.
+        answered = {result.tool_call_id for result in results}
+        results.extend(
+            Message.tool(call.tool_call_id, INTERRUPTED_TOOL_RESULT_CONTENT)
+            for call in calls
+            if call.tool_call_id not in answered
+        )
         return [Message.assistant(values[0].content, calls), *results, *extra]
 
     @classmethod
     def convert_message(cls, value: ConversationMessage) -> Message | None:
         """Convert one persisted message or ignore transport-only records."""
 
-        if value.payload.get("llm_ignore") is True:
+        if value.payload.get("llm_ignore") is True:  # noqa
             return None
         if value.kind is MessageKind.INPUT:
-            return Message.user(cls._input_content_with_attachment_placeholders(value))
+            return Message.user(
+                input_content_with_subagent_selection(
+                    cls._input_content_with_attachment_placeholders(value), value.payload
+                )
+            )
         if value.kind is MessageKind.META:
             if value.role is MessageRole.SYSTEM:
                 return Message.system(value.content)
@@ -317,6 +416,9 @@ class ConversationContextBuilder:
                     value.content,
                 )
             return Message.user(value.content)
+        if value.kind is MessageKind.IMAGE_ANALYSIS:
+            model_text = str(value.payload.get("model_text") or "").strip()
+            return Message.user(model_text) if model_text else None
         if value.kind is MessageKind.SYSTEM:
             return Message.system(value.content)
         if value.kind is MessageKind.ASSISTANT:

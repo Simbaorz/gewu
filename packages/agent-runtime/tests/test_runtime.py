@@ -705,8 +705,11 @@ async def test_runtime_inspection_repairs_malformed_pending_ask(
     assert await store.get_state("c1", "pending_ask", include_expired=True) is None
 
 
+@pytest.mark.parametrize("supports_batch", [True, False])
 async def test_runtime_cleanup_resolves_expired_pending_asks(
     principal: PrincipalRef,
+    supports_batch: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     store = InMemoryRuntimeStore()
     await store.create_conversation(Conversation(conversation_id="c1", owner=principal))
@@ -731,6 +734,8 @@ async def test_runtime_cleanup_resolves_expired_pending_asks(
         ),
         expected_revision=0,
     )
+    if not supports_batch:
+        monkeypatch.setattr(store, "get_runs", None)
     runtime = AgentRuntime(store=store)
 
     resolved_count = await runtime.cleanup_expired_pending_asks()
@@ -1454,6 +1459,81 @@ async def test_runtime_coordinates_and_interrupts_across_instances(
     assert [message.kind for message in messages if message.run_id == first.run_id] == [
         MessageKind.INPUT
     ]
+
+
+@pytest.mark.parametrize("termination", ["cancelled", "result_write_failed"])
+async def test_next_turn_repairs_missing_tool_result_without_reexecuting_or_rewriting_history(
+    principal: PrincipalRef,
+    workspace: WorkspaceSession,
+    termination: str,
+) -> None:
+    started = asyncio.Event()
+    tool_calls = 0
+
+    @tool(description="Look up a value.")
+    async def lookup() -> dict[str, str]:
+        nonlocal tool_calls
+        tool_calls += 1
+        started.set()
+        if termination == "cancelled":
+            await asyncio.Event().wait()
+        return {"value": "actual result"}
+
+    class ResultWriteFailureStore(InMemoryRuntimeStore):
+        async def append_messages_for_run(self, run_id, messages, **kwargs):
+            if termination == "result_write_failed" and any(
+                message.kind is MessageKind.TOOL_RESULT for message in messages
+            ):
+                raise RuntimeError("result persistence failed")
+            return await super().append_messages_for_run(run_id, messages, **kwargs)
+
+    store = ResultWriteFailureStore()
+    runtime = AgentRuntime(store=store)
+    model = ScriptedChatModel(
+        [
+            [
+                ModelStreamChunk(
+                    tool_calls=(ToolCall(tool_call_id="unfinished", name="lookup", arguments={}),)
+                )
+            ],
+            [ModelStreamChunk(content_delta="continued")],
+        ]
+    )
+    bindings = TurnBindings(model=model, workspace=workspace, tool_set=ToolSet((lookup,)))
+    try:
+        first = await runtime.start_turn(TurnRequest(invoker=principal, content="start"), bindings)
+        task = asyncio.create_task(_collect_turn(first))
+        await asyncio.wait_for(started.wait(), timeout=1)
+        if termination == "cancelled":
+            await runtime.interrupt_conversation(
+                first.conversation_id, principal, expected_run_id=first.run_id
+            )
+        events = await asyncio.wait_for(task, timeout=1)
+        assert isinstance(events[-1], ExecutionError)
+        before = await store.list_messages(first.conversation_id)
+        assert any(message.kind is MessageKind.TOOL_USE for message in before)
+        assert not any(message.kind is MessageKind.TOOL_RESULT for message in before)
+
+        following = await runtime.start_turn(
+            TurnRequest(
+                invoker=principal,
+                conversation_id=first.conversation_id,
+                content="continue",
+            ),
+            bindings,
+        )
+        assert isinstance((await _collect_turn(following))[-1], AssistantFinal)
+        request = model.requests[-1][0]
+        index = next(i for i, message in enumerate(request) if message.tool_calls)
+        assert request[index + 1].role.value == "tool"
+        assert request[index + 1].tool_call_id == "unfinished"
+        assert "outcome is unknown" in request[index + 1].content
+        assert tool_calls == 1
+        after = await store.list_messages(first.conversation_id)
+        assert after[: len(before)] == before
+        assert not any(message.kind is MessageKind.TOOL_RESULT for message in after)
+    finally:
+        await runtime.stop()
 
 
 async def test_interrupt_persists_cancelled_state_before_returning(
@@ -3046,3 +3126,33 @@ async def test_runtime_persists_and_reconciles_read_before_write_state(
     assert "has not been read" in third_result.result.output_payload()["error"]
     assert await workspace.read_text("/tracked.txt") == "second"
     assert await store.get_state(first.conversation_id, "file") is None
+
+
+async def test_runtime_checks_lease_status_once_per_streamed_delta_message(
+    principal: PrincipalRef,
+    workspace: WorkspaceSession,
+) -> None:
+    class CountingStatusRunLease(InMemoryRunLease):
+        def __init__(self) -> None:
+            super().__init__()
+            self.status_calls = 0
+
+        async def status(self, conversation_id: str, run_id: str) -> RunLeaseStatus:
+            self.status_calls += 1
+            return await super().status(conversation_id, run_id)
+
+    lease = CountingStatusRunLease()
+    store = InMemoryRuntimeStore()
+    runtime = AgentRuntime(store=store, run_lease=lease)
+    chunks = [ModelStreamChunk(content_delta=f"chunk-{index} ") for index in range(20)]
+    session = await runtime.start_turn(
+        TurnRequest(invoker=principal, content="stream"),
+        TurnBindings(model=ScriptedChatModel([chunks]), workspace=workspace),
+    )
+
+    events = await _collect_turn(session)
+
+    deltas = [event for event in events if isinstance(event, AssistantDelta)]
+    assert len(deltas) == 20
+    assert isinstance(events[-1], AssistantFinal)
+    assert lease.status_calls == 2

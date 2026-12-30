@@ -13,6 +13,7 @@ import pytest
 from gewu_core import archive
 from gewu_core.archive import (
     ArchiveLimitExceededError,
+    ArchiveValidationError,
     DirectoryArchiveTooLargeError,
     create_directory_archive,
     extract_zip_package,
@@ -101,6 +102,40 @@ def test_extract_zip_package_recovers_legacy_utf8_member_names(tmp_path: Path) -
         extract_zip_package(package, destination, 1024 * 1024)
 
     assert (destination / expected_path).read_text(encoding="utf-8") == "doc"
+
+
+def test_extract_zip_package_rejects_unsupported_lzma_compression(tmp_path: Path) -> None:
+    archive_path = tmp_path / "lzma.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_LZMA) as package:
+        package.writestr("a.txt", "hello world")
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with (
+        zipfile.ZipFile(archive_path) as package,
+        pytest.raises(ArchiveValidationError, match="unsupported zip compression"),
+    ):
+        extract_zip_package(package, destination, 1024 * 1024)
+
+
+def test_extract_zip_package_enforces_actual_decompressed_size_on_spoofed_header(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from io import BytesIO
+
+    archive_path = tmp_path / "spoofed.zip"
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as package:
+        package.writestr("bomb.txt", b"A" * 16)
+    destination = tmp_path / "extracted"
+    destination.mkdir()
+
+    with zipfile.ZipFile(archive_path) as package:
+        # Simulate a spoofed header whose declared size is small (16 B) while
+        # actual decompressed stream yields > max_package_bytes (1024 B).
+        monkeypatch.setattr(package, "open", lambda _member: BytesIO(b"A" * 2048))
+        with pytest.raises(ArchiveLimitExceededError, match="exceeds 1024 bytes limit"):
+            extract_zip_package(package, destination, 1024)
 
 
 def test_extract_zip_package_rejects_excessive_entry_count(

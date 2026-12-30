@@ -9,6 +9,7 @@ from gewu_agent_runtime.workspace.contracts import (
     WorkspaceLineVisitor,
     WorkspaceMount,
     WorkspaceTextRange,
+    WorkspaceWritePreflight,
 )
 from gewu_agent_runtime.workspace.errors import (
     WorkspaceCapacityError,
@@ -39,4 +40,5 @@ __all__ = [
     "WorkspaceScanLimitError",
     "WorkspaceSession",
     "WorkspaceTextRange",
+    "WorkspaceWritePreflight",
 ]

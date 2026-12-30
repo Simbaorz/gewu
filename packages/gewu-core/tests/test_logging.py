@@ -33,14 +33,14 @@ class _BlockingHandler(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
         self.started = threading.Event()
-        self.unblock = threading.Event()
+        self.release = threading.Event()
         self.thread_ids: list[int] = []
         self.messages: list[str] = []
 
     def emit(self, record: logging.LogRecord) -> None:
         self.thread_ids.append(threading.get_ident())
         self.started.set()
-        self.unblock.wait(timeout=5)
+        self.release.wait(timeout=5)
         self.messages.append(self.format(record))
 
 
@@ -48,8 +48,10 @@ class _RecordingHandler(logging.Handler):
     def __init__(self) -> None:
         super().__init__()
         self.messages: list[str] = []
+        self.records: list[logging.LogRecord] = []
 
     def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
         self.messages.append(self.format(record))
 
 
@@ -82,7 +84,7 @@ async def test_slow_sink_never_runs_on_event_loop_thread(
     assert sink.started.wait(timeout=1)
     assert sink.thread_ids[0] != event_loop_thread
     await asyncio.sleep(0)
-    sink.unblock.set()
+    sink.release.set()
     shutdown_logging()
     assert sink.messages == ["message value"]
 
@@ -108,7 +110,7 @@ def test_full_queue_drops_without_blocking_request_thread(
     assert stats.queued == 1
     assert stats.dropped_total == 1
     assert stats.dropped_pending_notice == 1
-    sink.unblock.set()
+    sink.release.set()
     shutdown_logging()
 
 
@@ -132,38 +134,48 @@ def test_shutdown_restores_handlers_and_stops_listener(
     assert logging_queue_stats().listener_alive is False
 
 
-def test_queue_boundary_preserves_third_party_exception_details(
+@pytest.mark.parametrize("named_arguments", [False, True])
+def test_queue_preserves_third_party_exception_details(
     isolated_root_logger: logging.Logger,
+    named_arguments: bool,
 ) -> None:
-    sink = _BlockingHandler()
-    sink.unblock.set()
+    sink = _RecordingHandler()
     isolated_root_logger.addHandler(sink)
     configure_logging(LoggingSettings(queue_capacity=8))
     logger = logging.getLogger("third.party")
 
     try:
-        raise RuntimeError("external adapter failed")
+        raise RuntimeError("upstream response was not JSON")
     except RuntimeError as exc:
-        logger.error(
-            "Third-party request failed error=%s",
-            exc,
-            exc_info=True,
-            stack_info=True,
-        )
+        if named_arguments:
+            logger.error(
+                "Third-party request failed error=%(error)s",
+                {"error": exc},
+                exc_info=True,
+                stack_info=True,
+            )
+        else:
+            logger.error(
+                "Third-party request failed error=%s",
+                exc,
+                exc_info=True,
+                stack_info=True,
+            )
 
-    assert sink.started.wait(timeout=1)
     shutdown_logging()
     rendered = "\n".join(sink.messages)
-    assert rendered.startswith("Third-party request failed error=<RuntimeError>")
-    assert "Traceback" in rendered
-    assert "RuntimeError: external adapter failed" in rendered
-    assert "Stack (most recent call last)" in rendered
+    assert rendered.startswith("Third-party request failed error=upstream response was not JSON")
+    assert "RuntimeError: upstream response was not JSON" in rendered
+    assert "Traceback (most recent call last):" in rendered
+    assert "Stack (most recent call last):" in rendered
 
 
-def test_bootstrap_record_factory_preserves_late_third_party_tracebacks(
+def test_bootstrap_preserves_factory_and_late_third_party_exception_details(
     isolated_root_logger: logging.Logger,
 ) -> None:
+    original_factory = logging.getLogRecordFactory()
     init_logging()
+    assert logging.getLogRecordFactory() is original_factory
     sink = _RecordingHandler()
     logger = logging.getLogger("late.third.party")
     old_handlers = list(logger.handlers)
@@ -172,14 +184,44 @@ def test_bootstrap_record_factory_preserves_late_third_party_tracebacks(
     logger.propagate = False
     try:
         try:
-            raise OSError("bootstrap failed")
-        except OSError as exc:
-            logger.error("Startup failed: %s", exc, exc_info=True)
+            raise OSError("configuration file is unavailable")
+        except OSError:
+            logger.exception("Startup failed")
 
         assert len(sink.messages) == 1
-        assert sink.messages[0].startswith("Startup failed: <OSError>")
-        assert "Traceback" in sink.messages[0]
-        assert "OSError: bootstrap failed" in sink.messages[0]
+        assert sink.messages[0].startswith("Startup failed\nTraceback")
+        assert "OSError: configuration file is unavailable" in sink.messages[0]
     finally:
+        logger.handlers[:] = old_handlers
+        logger.propagate = old_propagate
+
+
+def test_queue_copies_records_for_each_output_target(
+    isolated_root_logger: logging.Logger,
+) -> None:
+    root_sink = _RecordingHandler()
+    child_sink = _RecordingHandler()
+    isolated_root_logger.addHandler(root_sink)
+    logger = logging.getLogger("test.multiple.outputs")
+    old_handlers = list(logger.handlers)
+    old_propagate = logger.propagate
+    logger.handlers[:] = [child_sink]
+    logger.propagate = True
+    try:
+        configure_logging(LoggingSettings(queue_capacity=8))
+        record = logging.LogRecord(logger.name, logging.INFO, __file__, 0, "value=%s", (42,), None)
+
+        logger.handle(record)
+        shutdown_logging()
+
+        assert root_sink.messages == ["value=42"]
+        assert child_sink.messages == ["value=42"]
+        assert root_sink.records[0] is not record
+        assert child_sink.records[0] is not record
+        assert root_sink.records[0] is not child_sink.records[0]
+        assert not hasattr(record, "_gewu_log_sinks")
+        assert not hasattr(record, "message")
+    finally:
+        shutdown_logging()
         logger.handlers[:] = old_handlers
         logger.propagate = old_propagate

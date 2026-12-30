@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
+import threading
 from asyncio import current_task
-from collections.abc import AsyncIterator, Awaitable, Sequence
+from collections.abc import AsyncIterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import (
     AbstractAsyncContextManager,
     AbstractContextManager,
@@ -19,10 +22,29 @@ from pathlib import Path
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
-from gewu_core.file_tasks import FileTaskLane, run_file_mutation, run_file_task
+from gewu_core.concurrency import finish_before_cancelling
+from gewu_core.file_tasks import FileTaskLane, run_file_task
 from gewu_core.runtime_temp import runtime_temp_subdir
 
 _FILE_LOCK_POLL_INTERVAL_SECONDS = 0.05
+_FILE_LOCK_RELEASE_LOCK = threading.Lock()
+_FILE_LOCK_RELEASE_PID: int | None = None
+_FILE_LOCK_RELEASE_EXECUTOR: ThreadPoolExecutor | None = None
+
+
+def _file_lock_release_executor() -> ThreadPoolExecutor:
+    global _FILE_LOCK_RELEASE_EXECUTOR, _FILE_LOCK_RELEASE_PID
+    pid = os.getpid()
+    if _FILE_LOCK_RELEASE_EXECUTOR is not None and _FILE_LOCK_RELEASE_PID == pid:
+        return _FILE_LOCK_RELEASE_EXECUTOR
+    with _FILE_LOCK_RELEASE_LOCK:
+        if _FILE_LOCK_RELEASE_EXECUTOR is None or _FILE_LOCK_RELEASE_PID != pid:
+            _FILE_LOCK_RELEASE_EXECUTOR = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="gewu-file-unlock",
+            )
+            _FILE_LOCK_RELEASE_PID = pid
+        return _FILE_LOCK_RELEASE_EXECUTOR
 
 
 class TaskReentrantFileLock:
@@ -104,23 +126,12 @@ async def _bounded_file_lock(path: Path) -> AsyncIterator[None]:
         yield
     finally:
         if acquired:
-            await _finish_critical(
-                run_file_mutation(
-                    lock.release,
-                    force=True,
-                    lane=FileTaskLane.INTERACTIVE,
+            # An acquired lock must be released even if filesystem admission is full.
+            await finish_before_cancelling(
+                asyncio.get_running_loop().run_in_executor(
+                    _file_lock_release_executor(), lambda: lock.release(force=True)
                 )
             )
-
-
-async def _finish_critical[ResultT](awaitable: Awaitable[ResultT]) -> ResultT:
-    task = asyncio.ensure_future(awaitable)
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            continue
-    return task.result()
 
 
 def _try_acquire_file_lock(lock: FileLock) -> bool:

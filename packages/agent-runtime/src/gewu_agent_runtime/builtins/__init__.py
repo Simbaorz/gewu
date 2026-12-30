@@ -7,7 +7,12 @@ from gewu_agent_runtime.builtins.ask import (
     ask_user,
     ask_user_tool,
 )
-from gewu_agent_runtime.builtins.bash import BashOutput, bash
+from gewu_agent_runtime.builtins.bash import (
+    BashDescriptionProfile,
+    BashOutput,
+    bash,
+    build_bash_tool,
+)
 from gewu_agent_runtime.builtins.files import (
     FILE_TOOLS,
     append,
@@ -49,11 +54,24 @@ from gewu_agent_runtime.builtins.skills import (
     skill,
     skill_tool,
 )
+from gewu_agent_runtime.builtins.subagent import (
+    DelegateAgentInput,
+    SubAgentDelegate,
+    SubAgentDescriptor,
+    SubAgentResult,
+    build_delegate_agent_tool,
+)
 
 __all__ = [
+    "DelegateAgentInput",
+    "SubAgentDelegate",
+    "SubAgentDescriptor",
+    "SubAgentResult",
+    "build_delegate_agent_tool",
     "AskOption",
     "AskOutput",
     "AskQuestion",
+    "BashDescriptionProfile",
     "BashOutput",
     "FILE_TOOLS",
     "SceneCatalog",
@@ -75,6 +93,7 @@ __all__ = [
     "append",
     "bash",
     "bind_skill_tool",
+    "build_bash_tool",
     "build_skill_document",
     "delete",
     "edit",

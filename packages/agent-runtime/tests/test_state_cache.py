@@ -25,7 +25,7 @@ async def test_memory_state_cache_evicts_the_least_recently_used_entry() -> None
 async def test_memory_state_cache_expires_entries_by_cache_ttl(monkeypatch) -> None:
     now = 100.0
     monkeypatch.setattr(
-        "gewu_agent_runtime.persistence.memory.time.monotonic",
+        "gewu_agent_runtime.persistence.cache.time.monotonic",
         lambda: now,
     )
     cache = InMemoryStateCache(max_entries=2, ttl_seconds=1)

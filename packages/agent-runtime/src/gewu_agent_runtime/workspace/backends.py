@@ -346,6 +346,14 @@ class LocalWorkspaceBackend:
             self._root.mkdir(parents=True, exist_ok=True)
         self._lock = asyncio.Lock()
 
+    async def check_write_size(self, path: str, size: int) -> None:
+        """Preflight capacity without replacing the locked checks in write_bytes."""
+
+        async with self._lock:
+            await run_file_task(
+                self._check_write_size_sync, path, size, lane=FileTaskLane.INTERACTIVE
+            )
+
     async def stat(self, path: str) -> WorkspaceEntry:
         return await run_file_task(self._stat_sync, path, lane=FileTaskLane.INTERACTIVE)
 
@@ -459,9 +467,14 @@ class LocalWorkspaceBackend:
                 lane=FileTaskLane.INTERACTIVE,
             )
 
-    def _physical(self, path: str) -> Path:
+    def _physical(self, path: str, *, follow_leaf_symlink: bool = True) -> Path:
         relative = normalize_backend_path(path)
-        physical = (self._root / relative).resolve()
+        candidate = self._root / relative
+        physical = (
+            candidate.resolve()
+            if follow_leaf_symlink or not relative
+            else candidate.parent.resolve() / candidate.name
+        )
         try:
             physical.relative_to(self._root)
         except ValueError as exc:
@@ -580,10 +593,16 @@ class LocalWorkspaceBackend:
         return self._stat_sync(path)
 
     def _delete_sync(self, path: str, recursive: bool) -> None:
-        physical = self._physical(path)
+        relative = normalize_backend_path(path)
+        if relative.split("/", 1)[0] in self._protected_directory_names:
+            raise WorkspacePermissionError(self._protected_path_error)
+        physical = self._physical(relative, follow_leaf_symlink=False)
         self._require_mutation_path(physical)
         if physical == self._root:
             raise WorkspacePathError("Cannot delete the backend root.")
+        if physical.is_symlink():
+            physical.unlink()
+            return
         if physical.is_file():
             physical.unlink()
             return
@@ -599,22 +618,61 @@ class LocalWorkspaceBackend:
         destination: str,
         overwrite: bool,
     ) -> WorkspaceEntry:
-        source_path = self._physical(source)
-        destination_path = self._physical(destination)
+        for path in (source, destination):
+            if normalize_backend_path(path).split("/", 1)[0] in self._protected_directory_names:
+                raise WorkspacePermissionError(self._protected_path_error)
+        source_path = self._physical(source, follow_leaf_symlink=False)
+        destination_path = self._physical(destination, follow_leaf_symlink=False)
         self._require_mutation_path(source_path)
         self._require_mutation_path(destination_path)
-        if not source_path.exists():
+        if self._root in (source_path, destination_path):
+            raise WorkspacePathError("Cannot move or replace the backend root.")
+        if not source_path.is_symlink() and not source_path.exists():
             raise WorkspaceNotFoundError(f"Path does not exist: {source}")
-        if destination_path.exists() and not overwrite:
+        destination_exists = destination_path.is_symlink() or destination_path.exists()
+        if destination_exists and not overwrite:
             raise FileExistsError(destination)
+        if source_path == destination_path:
+            return self._move_entry(destination, destination_path)
+        if (
+            not source_path.is_symlink()
+            and source_path.is_dir()
+            and source_path in destination_path.parents
+        ) or (
+            destination_exists
+            and not destination_path.is_symlink()
+            and destination_path.is_dir()
+            and destination_path in source_path.parents
+        ):
+            raise WorkspacePathError("Move source and destination directories overlap.")
         destination_path.parent.mkdir(parents=True, exist_ok=True)
-        if destination_path.exists():
-            if destination_path.is_dir():
+        if destination_exists:
+            if not destination_path.is_symlink() and destination_path.is_dir():
                 shutil.rmtree(destination_path)
             else:
                 destination_path.unlink()
         source_path.replace(destination_path)
-        return self._stat_sync(destination)
+        return self._move_entry(destination, destination_path)
+
+    def _move_entry(self, path: str, physical: Path) -> WorkspaceEntry:
+        # A dangling or external symlink can be moved safely without reading its target.
+        if physical.is_symlink():
+            metadata = physical.lstat()
+            return WorkspaceEntry(
+                path=normalize_backend_path(path),
+                entry_type=EntryType.FILE,
+                size=metadata.st_size,
+                version=str(file_version(metadata)),
+            )
+        return self._stat_sync(path)
+
+    def _check_write_size_sync(self, path: str, size: int) -> None:
+        if size < 0:
+            raise ValueError("Projected write size must be non-negative.")
+        physical = self._physical(path)
+        self._require_mutation_path(physical)
+        self._require_file_size(size)
+        self._require_total_size(physical, size)
 
     def _write_sync(
         self,

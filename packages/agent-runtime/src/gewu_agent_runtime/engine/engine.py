@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from contextlib import aclosing, asynccontextmanager
 
-from gewu_agent_runtime.context_tokens import ContextTokenEstimator
+from gewu_agent_runtime.context_tokens import (
+    DEFAULT_CONTEXT_HARD_LIMIT_PERCENT,
+    ContextTokenEstimator,
+)
 from gewu_agent_runtime.engine.events import (
     AgentEvent,
     AskRequested,
@@ -15,6 +19,7 @@ from gewu_agent_runtime.engine.events import (
     AssistantIntermediate,
     ExecutionError,
     ExecutionRequest,
+    FullCompactProgress,
     ToolResultEvent,
     ToolUse,
 )
@@ -25,8 +30,10 @@ from gewu_agent_runtime.llm import (
     ContentPartType,
     Message,
     MessageRole,
+    ModelRequestContext,
     ModelTool,
     ModelTraceSink,
+    PreparedModelRequest,
     ToolCall,
 )
 from gewu_agent_runtime.tools import (
@@ -39,6 +46,9 @@ from gewu_agent_runtime.tools import (
 from gewu_core.ids import new_id
 
 logger = logging.getLogger(__name__)
+type ContextMaintenance = Callable[
+    [list[Message], PreparedModelRequest, ChatModel, int], AsyncGenerator[FullCompactProgress, None]
+]
 _REDACTED_TOOL_RESULT = json.dumps(
     {"redacted": "sensitive tool result"},
     separators=(",", ":"),
@@ -55,66 +65,111 @@ class AgentEngine:
         model_provider: ChatModelProvider | None = None,
         tool_executor: ToolExecutor,
         model_trace_sink: ModelTraceSink | None = None,
+        model_request_context: ModelRequestContext | None = None,
+        context_maintenance: ContextMaintenance | None = None,
+        context_hard_limit_percent: int = DEFAULT_CONTEXT_HARD_LIMIT_PERCENT,
     ) -> None:
         """Initialize one turn-bound engine."""
 
         if (model is None) == (model_provider is None):
             raise ValueError("Exactly one of model or model_provider is required.")
+        if not 1 <= context_hard_limit_percent <= 100:
+            raise ValueError("context_hard_limit_percent must be between 1 and 100.")
         self._model = model
         self._model_provider = model_provider
         self._tools = tool_executor
         self._model_trace_sink = model_trace_sink
+        self._model_request_context = model_request_context
+        self._context_maintenance = context_maintenance
+        self._context_hard_limit_percent = context_hard_limit_percent
 
-    async def execute(self, request: ExecutionRequest) -> AsyncIterator[AgentEvent]:
+    async def execute(
+        self, request: ExecutionRequest
+    ) -> AsyncGenerator[AgentEvent | FullCompactProgress, None]:
         """Execute until a final response, failure, or ask suspension."""
 
+        try:
+            async with aclosing(self._execute(request)) as events:
+                async for event in events:
+                    yield event
+        finally:
+            if self._model_request_context is not None:
+                await self._model_request_context.aclose()
+
+    @asynccontextmanager
+    async def _prepare_request(
+        self, messages: Sequence[Message], tools: Sequence[ModelTool]
+    ) -> AsyncIterator[PreparedModelRequest]:
+        if self._model_request_context is None:
+            yield PreparedModelRequest(messages=messages)
+        else:
+            async with self._model_request_context.prepare(messages, tools) as prepared:
+                yield prepared
+
+    async def _execute(
+        self, request: ExecutionRequest
+    ) -> AsyncGenerator[AgentEvent | FullCompactProgress, None]:
         messages = list(request.messages)
         for _ in range(request.max_iterations):
-            model = (
-                self._model
-                if self._model is not None
-                else await self._resolve_model(messages, request.tools)
-            )
             message_id = new_id()
             text_parts: list[str] = []
+            has_visible_text = False
             tool_calls: list[ToolCall] = []
-            if _messages_have_images(messages) and not model.support_vision:
-                yield ExecutionError(code="vision_unsupported", message="当前模型不支持图片输入。")
-                return
-            model_name = model.model_name or "unknown"
-            estimated_tokens = await ContextTokenEstimator(model_name).estimate_async(
-                messages,
-                request.tools,
-            )
-            hard_limit = int(model.context_window * 0.9)
-            if estimated_tokens >= hard_limit:
-                yield ExecutionError(
-                    code="context_limit_exceeded",
-                    message=(
-                        "Conversation context reached the safe model limit. "
-                        "Start a new Chat turn so the history can be compacted."
-                    ),
+            async with self._prepare_request(messages, request.tools) as prepared:
+                model = (
+                    self._model
+                    if self._model is not None
+                    else await self._resolve_model(prepared.messages, request.tools)
                 )
-                return
-            await self._trace_request(model, messages, request.tools)
-            async for chunk in model.stream_chat(messages, request.tools):
-                input_tokens = chunk.usage.get("input_tokens", 0)
-                if input_tokens > 0:
-                    logger.info(
-                        "LLM input token observation. model_ref=%s provider=%s model=%s "
-                        "estimated_tokens=%s input_tokens=%s error_ratio=%.6f",
-                        model.model_ref,
-                        model.provider,
-                        model_name,
-                        estimated_tokens,
-                        input_tokens,
-                        (estimated_tokens - input_tokens) / input_tokens,
+                if _messages_have_images(prepared.messages) and not model.support_vision:
+                    yield ExecutionError(
+                        code="vision_unsupported", message="当前模型不支持图片输入。"
                     )
-                if chunk.content_delta:
-                    text_parts.append(chunk.content_delta)
-                    if "".join(text_parts).strip():
-                        yield AssistantDelta(message_id=message_id, content=chunk.content_delta)
-                tool_calls.extend(chunk.tool_calls)
+                    return
+                model_name = model.model_name or "unknown"
+                estimated_tokens = await ContextTokenEstimator(model_name).estimate_async(
+                    prepared.messages, request.tools
+                )
+                if self._context_maintenance is not None:
+                    original_messages = prepared.messages
+                    async with aclosing(
+                        self._context_maintenance(messages, prepared, model, estimated_tokens)
+                    ) as maintenance:
+                        async for progress in maintenance:
+                            yield progress
+                    if prepared.messages is not original_messages:
+                        estimated_tokens = await ContextTokenEstimator(model_name).estimate_async(
+                            prepared.messages, request.tools
+                        )
+                hard_limit = model.context_window * self._context_hard_limit_percent // 100
+                if estimated_tokens >= hard_limit:
+                    yield ExecutionError(
+                        code="context_limit_exceeded",
+                        message="Conversation context cannot fit within the safe model limit.",
+                    )
+                    return
+                await self._trace_request(model, prepared.messages, request.tools)
+                async for chunk in model.stream_chat(prepared.messages, request.tools):
+                    input_tokens = chunk.usage.get("input_tokens", 0)
+                    if input_tokens > 0:
+                        logger.info(
+                            "LLM input token observation. model_ref=%s provider=%s model=%s "
+                            "estimated_tokens=%s input_tokens=%s error_ratio=%.6f",
+                            model.model_ref,
+                            model.provider,
+                            model_name,
+                            estimated_tokens,
+                            input_tokens,
+                            (estimated_tokens - input_tokens) / input_tokens,
+                        )
+                    if chunk.content_delta:
+                        text_parts.append(chunk.content_delta)
+                        if not has_visible_text and chunk.content_delta.strip():
+                            has_visible_text = True
+                        if has_visible_text:
+                            yield AssistantDelta(message_id=message_id, content=chunk.content_delta)
+                    tool_calls.extend(chunk.tool_calls)
+                prepared.completed = bool(tool_calls or has_visible_text)
 
             assistant_text = "".join(text_parts)
             if tool_calls:
@@ -154,7 +209,7 @@ class AgentEngine:
     async def _trace_request(
         self,
         model: ChatModel,
-        messages: list[Message],
+        messages: Sequence[Message],
         tools: Sequence[ModelTool],
     ) -> None:
         if self._model_trace_sink is None:
@@ -182,12 +237,13 @@ class AgentEngine:
     ) -> AsyncIterator[AgentEvent]:
         extra_messages: list[Message] = []
         for call in calls:
-            yield ToolUse(
+            tool_use = ToolUse(
                 call=call,
                 assistant_text=assistant_text if assistant_text.strip() else "",
                 assistant_message_id=assistant_message_id,
             )
-            result = await self._tools.execute(call)
+            yield tool_use
+            result = await self._tools.execute(call, tool_message_id=tool_use.message_id)
             if result.mode is ToolResultMode.SUSPENDED:
                 if not isinstance(result.output, AskSuspension):
                     result = ToolResult(
@@ -259,13 +315,13 @@ def _tool_result_trace_enabled(name: str, tools: Sequence[ModelTool]) -> bool:
 
 def _extra_message(value: dict[str, object]) -> Message:
     role = value.get("role")
-    content = str(value.get("content") or "")
+    content = str(value.get("content") or "")  # noqa
     if role == MessageRole.SYSTEM.value:
         return Message.system(content)
     if role == MessageRole.ASSISTANT.value:
         return Message.assistant(content)
     if role == MessageRole.TOOL.value:
-        return Message.tool(str(value.get("tool_call_id") or ""), content)
+        return Message.tool(str(value.get("tool_call_id") or ""), content)  # noqa
     return Message.user(content)
 
 

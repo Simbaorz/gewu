@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 
-from gewu_agent_runtime.tools import ToolContext, ToolResult, ToolSet, ToolSetBuilder, tool
+from gewu_agent_runtime.tools import Tool, ToolContext, ToolResult, ToolSet, ToolSetBuilder, tool
 from gewu_agent_runtime.workspace import (
     AccessMode,
     InMemoryWorkspaceBackend,
@@ -13,7 +15,7 @@ from gewu_agent_runtime.workspace import (
 )
 
 
-@tool(description="Read a value.", allow_parallel=True)
+@tool(description="Read a value.")
 def read_value() -> ToolResult:
     return ToolResult(output={"value": "read"})
 
@@ -21,6 +23,12 @@ def read_value() -> ToolResult:
 @tool(description="Write a value.", writes_workspace=True)
 def write_value() -> ToolResult:
     return ToolResult(output={"value": "written"})
+
+
+@pytest.mark.parametrize("name", ["allow_parallel", "retry_on_failure", "max_retries"])
+def test_tool_contract_has_no_unsupported_execution_options(name: str) -> None:
+    assert name not in Tool.model_fields
+    assert name not in inspect.signature(tool).parameters
 
 
 def test_builder_composes_named_versioned_tool_set() -> None:
@@ -35,7 +43,6 @@ def test_builder_composes_named_versioned_tool_set() -> None:
     assert tool_set.version == "v1"
     assert tuple(tool.name for tool in tool_set.all()) == ("read_value", "write_value")
     assert tool_set.get("read_value") is read_value
-    assert read_value.allow_parallel is True
 
 
 def test_read_only_tool_set_removes_workspace_mutations() -> None:

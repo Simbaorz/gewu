@@ -34,7 +34,7 @@ class InstrumentedAsyncAdaptedQueuePool(AsyncAdaptedQueuePool):
         started = time.perf_counter()
         outcome = "success"
         try:
-            return super()._do_get()
+            return super()._do_get()  # noqa
         except SqlAlchemyTimeoutError:
             outcome = "timeout"
             raise

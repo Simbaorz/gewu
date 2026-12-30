@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from gewu_agent_runtime.context import ConversationContextBuilder
@@ -144,7 +146,7 @@ def test_context_converts_persisted_turn_events_to_model_messages() -> None:
                 MessageRole.ASSISTANT,
                 "checking",
                 payload={
-                    "tool_call_id": "call-1",
+                    "tool_call_id": "call-3",
                     "tool_name": "echo",
                     "arguments": {"text": "hi"},
                 },
@@ -160,7 +162,7 @@ def test_context_converts_persisted_turn_events_to_model_messages() -> None:
             "checking",
             (
                 ToolCall(
-                    tool_call_id="call-1",
+                    tool_call_id="call-3",
                     name="echo",
                     arguments={"text": "hi"},
                 ),
@@ -216,6 +218,127 @@ def test_context_groups_only_explicit_assistant_response_ids() -> None:
     assert all(
         message.trace_result is False for message in converted if message.role.value == "tool"
     )
+
+
+@pytest.mark.parametrize("response_id", ["", "response-1"])
+@pytest.mark.parametrize("boundary", ["input", "error", "end"])
+def test_context_completes_interrupted_tool_calls_in_model_projection(response_id, boundary):
+    history = [
+        _message(
+            1,
+            MessageKind.TOOL_USE,
+            MessageRole.ASSISTANT,
+            "checking",
+            payload={
+                "tool_call_id": "unfinished",
+                "tool_name": "lookup",
+                "arguments": {},
+                **({"assistant_message_id": response_id} if response_id else {}),
+            },
+            run_id="previous",
+        ),
+    ]
+    if boundary != "end":
+        history.append(
+            _message(
+                2,
+                MessageKind.INPUT if boundary == "input" else MessageKind.ERROR,
+                MessageRole.USER if boundary == "input" else MessageRole.ASSISTANT,
+                "continue" if boundary == "input" else "cancelled",
+            )
+        )
+    before = [message.model_dump() for message in history]
+    messages = ConversationContextBuilder.build_messages(
+        None,
+        summary="",
+        history=history,
+        current_input_message=Message.user("next"),
+    )
+    assert messages[0].tool_calls[0].tool_call_id == "unfinished"
+    assert messages[1].role is MessageRole.TOOL
+    assert messages[1].tool_call_id == "unfinished"
+    assert json.loads(messages[1].content) == {
+        "error": "Tool execution was interrupted. The result is unavailable and the outcome is unknown. Do not assume success.",
+    }
+    assert [message.model_dump() for message in history] == before
+
+
+def test_context_repairs_only_missing_results_before_hints_and_next_batch():
+    history = [
+        _message(
+            1,
+            MessageKind.TOOL_USE,
+            MessageRole.ASSISTANT,
+            "checking",
+            payload={
+                "assistant_message_id": "batch",
+                "tool_call_id": "first",
+                "tool_name": "read",
+            },
+        ),
+        _message(
+            2,
+            MessageKind.TOOL_RESULT,
+            MessageRole.TOOL,
+            payload={
+                "tool_call_id": "first",
+                "tool_name": "read",
+                "trace_result": False,
+                "result": {"cleared": True, "message": "[Old tool result content cleared]"},
+            },
+        ),
+        _message(3, MessageKind.META, MessageRole.USER, "hint"),
+        _message(
+            4,
+            MessageKind.TOOL_USE,
+            MessageRole.ASSISTANT,
+            "checking",
+            payload={
+                "assistant_message_id": "batch",
+                "tool_call_id": "second",
+                "tool_name": "lookup",
+            },
+        ),
+        _message(
+            5,
+            MessageKind.TOOL_USE,
+            MessageRole.ASSISTANT,
+            "later",
+            payload={
+                "assistant_message_id": "next-batch",
+                "tool_call_id": "third",
+                "tool_name": "lookup",
+            },
+        ),
+        _message(
+            6,
+            MessageKind.TOOL_RESULT,
+            MessageRole.TOOL,
+            payload={
+                "tool_call_id": "third",
+                "is_error": True,
+                "result": {"error": "query failed"},
+            },
+        ),
+    ]
+    messages = ConversationContextBuilder.convert_messages(history)
+    assert [message.role.value for message in messages] == [
+        "assistant",
+        "tool",
+        "tool",
+        "user",
+        "assistant",
+        "tool",
+    ]
+    assert [call.tool_call_id for call in messages[0].tool_calls] == ["first", "second"]
+    assert messages[1].tool_call_id == "first"
+    assert messages[1].trace_result is False
+    assert json.loads(messages[1].content)["cleared"] is True
+    assert messages[2].tool_call_id == "second"
+    assert "Do not assume success" in messages[2].content
+    assert messages[3].content == "hint"
+    assert messages[-1].tool_call_id == "third"
+    assert json.loads(messages[-1].content) == {"error": "query failed"}
 
 
 def test_context_restores_trace_policy_without_serializing_it_to_provider_payload() -> None:

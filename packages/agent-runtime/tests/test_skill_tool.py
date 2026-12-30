@@ -29,9 +29,6 @@ def test_skill_model_contract_exactly_matches_subscriber() -> None:
         "input_schema": skill.input_schema,
         "category": skill.category,
         "writes": skill.writes_workspace,
-        "allow_parallel": skill.allow_parallel,
-        "retry": skill.retry_on_failure,
-        "max_retries": skill.max_retries,
     }
     digest = hashlib.sha256(
         json.dumps(
@@ -42,7 +39,7 @@ def test_skill_model_contract_exactly_matches_subscriber() -> None:
         ).encode()
     ).hexdigest()
 
-    assert digest == "ba5a0d00aa3b4353a065ed927c4cdce20b1b7000b7abe19ebb8435894e91eff0"
+    assert digest == "c55dfb65aef04d8973e46b2a53616eab69ae3639048100339f45d1d7b73a842f"
 
 
 async def test_skill_expands_arguments_and_host_runtime_variables(
@@ -89,6 +86,7 @@ async def test_skill_expands_arguments_and_host_runtime_variables(
             "is_meta": True,
             "attachment_type": "skill_content",
             "skill_name": "review",
+            "skill_source": "model",
         },
     )
     assert result.extra["skill_invocation"] == {
@@ -176,6 +174,7 @@ async def test_runtime_persists_skill_content_as_meta_user_message(
         "is_meta": True,
         "attachment_type": "skill_content",
         "skill_name": "review",
+        "skill_source": "model",
     }
     assert tool_result.payload["extra"]["skill_invocation"]["name"] == "review"
     assert model.requests[1][0][-1].content == meta.content

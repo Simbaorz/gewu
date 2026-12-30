@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
 from gewu_agent_runtime.domain.file_state import FileStateCache
+from gewu_agent_runtime.domain.models import SubagentEvent
 from gewu_agent_runtime.llm import ToolCall
 from gewu_agent_runtime.workspace import WorkspaceSession
 
@@ -99,7 +100,9 @@ class ToolContext(BaseModel):
 
     conversation_id: str
     run_id: str
-    workspace: SkipValidation[WorkspaceSession]
+    tool_message_id: str = ""
+    subagent_event_sink: SkipValidation[Callable[[SubagentEvent], Awaitable[None]] | None] = None
+    workspace: SkipValidation[WorkspaceSession | None] = None
     file_state_cache: SkipValidation[FileStateCache] = Field(default_factory=FileStateCache)
     bash_executor: SkipValidation[BashExecutor | None] = None
     bash_default_timeout_ms: int = Field(default=120_000, ge=1_000, le=600_000)
@@ -134,7 +137,7 @@ class ToolRuntimeBindings(BaseModel):
         *,
         conversation_id: str,
         run_id: str,
-        workspace: WorkspaceSession,
+        workspace: WorkspaceSession | None = None,
         file_state_cache: FileStateCache | None = None,
     ) -> ToolContext:
         """Combine host bindings with Runtime-owned identifiers and mutable file state."""
@@ -174,9 +177,6 @@ class Tool(BaseModel):
     function: SkipValidation[ToolCallable]
     category: str = "general"
     writes_workspace: bool = False
-    allow_parallel: bool = False
-    retry_on_failure: bool = True
-    max_retries: int = Field(default=2, ge=0)
     persistence_policy: PersistencePolicy = PersistencePolicy.FULL
     trace_result: bool = True
 
@@ -266,7 +266,7 @@ ToolRegistry = ToolSet
 
 
 class ToolExecutor:
-    """Execute model calls against a turn-bound registry."""
+    """Execute each model call once against a turn-bound registry, without retries."""
 
     def __init__(self, registry: ToolSet, context: ToolContext) -> None:
         """Initialize the executor."""
@@ -274,7 +274,7 @@ class ToolExecutor:
         self._registry = registry
         self._context = context
 
-    async def execute(self, call: ToolCall) -> ToolResult:
+    async def execute(self, call: ToolCall, *, tool_message_id: str = "") -> ToolResult:
         """Execute one call or return a safe unknown-tool error."""
 
         selected = self._registry.get(call.name)
@@ -283,4 +283,5 @@ class ToolExecutor:
                 output=ToolError(error=f"Unknown tool '{call.name}'"),
                 is_error=True,
             )
-        return await selected.execute(call.arguments, self._context)
+        context = self._context.model_copy(update={"tool_message_id": tool_message_id})
+        return await selected.execute(call.arguments, context)

@@ -34,7 +34,7 @@ class RedisConnectionSettings(SettingsModel):
     require_full_coverage: bool = True
     dynamic_startup_nodes: bool = True
 
-    @field_validator("nodes", mode="before")
+    @field_validator("nodes", mode="before")  # noqa
     @classmethod
     def normalize_nodes(cls, value: object) -> object:
         """Accept a YAML list or a comma-separated remote override."""

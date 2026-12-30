@@ -25,6 +25,7 @@ MESSAGE_OVERHEAD_TOKENS = 4
 TOOL_OVERHEAD_TOKENS = 12
 IMAGE_ESTIMATE_TOKENS = 1_600
 ESTIMATE_SAFETY_RATIO = 0.15
+DEFAULT_CONTEXT_HARD_LIMIT_PERCENT = 90
 _ENCODING_SOURCES = {
     "cl100k_base": (
         "https://openaipublic.blob.core.windows.net/encodings/cl100k_base.tiktoken",

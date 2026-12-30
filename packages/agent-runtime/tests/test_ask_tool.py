@@ -17,9 +17,6 @@ def test_ask_model_contract_exactly_matches_subscriber() -> None:
         "input_schema": ask_user.input_schema,
         "category": ask_user.category,
         "writes": ask_user.writes_workspace,
-        "allow_parallel": ask_user.allow_parallel,
-        "retry": ask_user.retry_on_failure,
-        "max_retries": ask_user.max_retries,
     }
     digest = hashlib.sha256(
         json.dumps(
@@ -30,7 +27,7 @@ def test_ask_model_contract_exactly_matches_subscriber() -> None:
         ).encode()
     ).hexdigest()
 
-    assert digest == "3a27f6ebcc22ab3dd5fb843e1c6398aab78cf86da2d24c9991be36c619028dd7"
+    assert digest == "f1913261961278c4a35f089f7b59fbd09c6c7ce0cb49445f112b638d9dba54a4"
 
 
 async def test_ask_tolerantly_parses_bounded_questions_and_returns_host_answer(

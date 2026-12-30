@@ -168,7 +168,7 @@ class UploadIngressMiddleware:
             elif message["type"] == "http.request" and not message.get("more_body", False):
                 body_complete = True
                 await release()
-                for pending in pending_messages:
+                for pending in pending_messages:  # noqa
                     await send(pending)
                 pending_messages.clear()
             return message

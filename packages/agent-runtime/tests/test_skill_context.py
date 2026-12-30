@@ -14,6 +14,7 @@ from gewu_agent_runtime.builtins import (
     SkillCatalogContractError,
     SkillDocument,
     SkillRegistry,
+    ask_user_tool,
     prepare_skill_turn,
     reconcile_skill_state,
     skill,
@@ -24,11 +25,18 @@ from gewu_agent_runtime.domain import (
     ConversationState,
     MessageKind,
 )
+from gewu_agent_runtime.engine import AskRequested, AssistantFinal, ExecutionError
 from gewu_agent_runtime.identity import PrincipalRef
 from gewu_agent_runtime.invocation import InvocationTarget, InvocationTargetKind
 from gewu_agent_runtime.llm import MessageRole, ModelStreamChunk, ScriptedChatModel, ToolCall
 from gewu_agent_runtime.persistence import InMemoryRuntimeStore
-from gewu_agent_runtime.runtime import AgentRuntime, TurnBindings, TurnRequest, TurnSession
+from gewu_agent_runtime.runtime import (
+    AgentRuntime,
+    AskAnswer,
+    TurnBindings,
+    TurnRequest,
+    TurnSession,
+)
 from gewu_agent_runtime.tools import ToolContext, ToolSet
 from gewu_agent_runtime.workspace import WorkspaceSession
 
@@ -65,9 +73,128 @@ async def _consume(session: TurnSession) -> list[object]:
     return [event async for event in session.stream()]
 
 
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize(
+    ("kind", "revoked"),
+    [("scene", ""), ("skill", ""), ("scene", "skill"), ("skill", "skill"), ("scene", "scene")],
+)
+async def test_ask_resume_preserves_exact_same_name_skill_selection(
+    principal: PrincipalRef, kind: str, revoked: str, restart: bool
+) -> None:
+    catalog = MemorySkillCatalog(
+        SkillDocument(asset_key="local", name="review", description="Local", content="LOCAL"),
+        SkillDocument(asset_key="shared", name="review", description="Shared", content="SHARED"),
+    )
+    scenes = MemorySceneCatalog(
+        SceneDocument(
+            asset_key="scene",
+            name="Review scene",
+            workspace_path="/scene",
+            required_skill_asset_key="shared",
+        )
+    )
+    model = ScriptedChatModel(
+        [
+            [
+                ModelStreamChunk(
+                    tool_calls=(
+                        ToolCall(
+                            tool_call_id="ask",
+                            name="ask_user",
+                            arguments={
+                                "questions": [
+                                    {
+                                        "question": "Continue?",
+                                        "header": "Next",
+                                        "options": [{"label": "Yes"}, {"label": "No"}],
+                                    }
+                                ]
+                            },
+                        ),
+                    )
+                )
+            ],
+            [
+                ModelStreamChunk(
+                    tool_calls=(
+                        ToolCall(
+                            tool_call_id="load",
+                            name="skill",
+                            arguments={"name": "review"},
+                        ),
+                    )
+                )
+            ],
+            [ModelStreamChunk(content_delta="done")],
+        ]
+    )
+    store = InMemoryRuntimeStore()
+    runtime = AgentRuntime(store=store)
+    resumed_runtime = runtime
+    bindings = TurnBindings(
+        model=model,
+        skill_catalog=catalog,
+        scene_catalog=scenes,
+        tool_set=ToolSet((skill, ask_user_tool())),
+    )
+    try:
+        session = await runtime.start_turn(
+            TurnRequest(
+                invoker=principal,
+                content="help",
+                invocation_target=InvocationTarget(
+                    kind=InvocationTargetKind(kind),
+                    resource_id="scene" if kind == "scene" else "shared",
+                    name="review",
+                ),
+            ),
+            bindings,
+        )
+        first_events = await _consume(session)
+        pending = first_events[-1]
+        assert isinstance(pending, AskRequested)
+        before = [
+            message
+            for message in await store.list_messages(session.conversation_id)
+            if message.payload.get("attachment_type") == "skill_content"
+        ]
+        if revoked == "skill":
+            catalog.skills = catalog.skills[:1]
+        elif revoked == "scene":
+            scenes.scenes.clear()
+        if restart:
+            resumed_runtime = AgentRuntime(store=store)
+        resumed = await resumed_runtime.resume_ask(
+            run_id=session.run_id,
+            invoker=principal,
+            answer=AskAnswer(ask_id=pending.ask_id, answers={"Continue?": "Yes"}),
+            bindings=bindings,
+        )
+        events = await _consume(resumed)
+        contents = [
+            message
+            for message in await store.list_messages(session.conversation_id)
+            if message.payload.get("attachment_type") == "skill_content"
+        ]
+        if revoked:
+            assert isinstance(events[-1], ExecutionError)
+            assert len(contents) == len(before)
+        else:
+            assert isinstance(events[-1], AssistantFinal)
+            assert len(contents) == len(before) + 1
+            assert contents[-1].content.endswith("SHARED")
+        assert not any(message.content.endswith("LOCAL") for message in contents)
+    finally:
+        await resumed_runtime.stop()
+        if resumed_runtime is not runtime:
+            await runtime.stop()
+
+
+@pytest.mark.parametrize("with_workspace", [False, True])
 async def test_runtime_lists_skills_once_and_tracks_model_invocation(
     principal: PrincipalRef,
     workspace: WorkspaceSession,
+    with_workspace: bool,
 ) -> None:
     store = InMemoryRuntimeStore()
     runtime = AgentRuntime(store=store)
@@ -102,7 +229,7 @@ async def test_runtime_lists_skills_once_and_tracks_model_invocation(
         TurnRequest(invoker=principal, content="use skill"),
         TurnBindings(
             model=model,
-            workspace=workspace,
+            workspace=workspace if with_workspace else None,
             tool_set=ToolSet((skill,)),
             skill_catalog=catalog,
         ),
@@ -141,7 +268,7 @@ async def test_runtime_lists_skills_once_and_tracks_model_invocation(
         ),
         TurnBindings(
             model=second_model,
-            workspace=workspace,
+            workspace=workspace if with_workspace else None,
             tool_set=ToolSet((skill,)),
             skill_catalog=catalog,
         ),
@@ -189,7 +316,7 @@ async def test_runtime_consumes_user_slash_skill_but_preserves_unknown_slash(
     await _consume(session)
     messages = await store.list_messages(session.conversation_id)
     assert messages[0].content == "/review diff"
-    assert messages[0].payload["llm_ignore"] is True
+    assert messages[0].payload.get("llm_ignore") is not True
     assert messages[0].payload["skill_command"] == {
         "asset_key": "skill_review",
         "skill_name": "review",
@@ -197,14 +324,14 @@ async def test_runtime_consumes_user_slash_skill_but_preserves_unknown_slash(
         "args": "diff",
     }
     assert [value.payload.get("attachment_type") for value in messages[1:4]] == [
+        "skill_listing",
         "skill_command_metadata",
         "skill_content",
-        "skill_listing",
     ]
     observed = "\n\n".join(
         value.content for value in model.requests[0][0] if value.role.value == "user"
     )
-    assert "/review diff" not in observed
+    assert "/review diff" in observed
     assert "<command-name>/review</command-name>" in observed
     assert "Review diff" in observed
 
@@ -214,11 +341,6 @@ async def test_runtime_consumes_user_slash_skill_but_preserves_unknown_slash(
             invoker=principal,
             conversation_id=session.conversation_id,
             content="/unknown args",
-            invocation_target=InvocationTarget(
-                kind=InvocationTargetKind.SKILL,
-                name="unknown",
-                arguments="args",
-            ),
         ),
         TurnBindings(model=unknown_model, workspace=workspace, skill_catalog=catalog),
     )
@@ -229,7 +351,7 @@ async def test_runtime_consumes_user_slash_skill_but_preserves_unknown_slash(
     assert "/unknown args" in observed
 
 
-async def test_structured_skill_target_falls_back_to_visible_name_winner(
+async def test_unavailable_structured_skill_target_keeps_user_input_without_substitution(
     principal: PrincipalRef,
     workspace: WorkspaceSession,
 ) -> None:
@@ -258,14 +380,13 @@ async def test_structured_skill_target_falls_back_to_visible_name_winner(
         TurnBindings(model=model, workspace=workspace, skill_catalog=catalog),
     )
 
-    await _consume(session)
-
-    messages = await store.list_messages(session.conversation_id)
-    assert messages[0].payload["skill_command"]["asset_key"] == "winner-review"
-    skill_content = next(
-        value for value in messages if value.payload.get("attachment_type") == "skill_content"
+    events = await _consume(session)
+    assert isinstance(events[-1], ExecutionError)
+    assert not model.requests
+    assert not any(
+        value.payload.get("attachment_type") == "skill_content"
+        for value in await store.list_messages(session.conversation_id)
     )
-    assert "Winner diff" in skill_content.content
 
 
 async def test_runtime_uses_host_scene_path_and_bound_skill_state(
@@ -322,15 +443,11 @@ async def test_runtime_uses_host_scene_path_and_bound_skill_state(
         "- Scene name: Fault Scene\n"
         "- Scene entry path: /workspace/company/acme/department/ops/.scenes/fault\n"
         "- Bound skill: fault_workflow\n"
+        "This is the current Scene until the user selects another Scene.\n"
         "</system-reminder>"
     )
     assert "tenant" not in scene.content
     assert messages[0].payload.get("llm_ignore") is None
-    system_message = model.requests[0][0][0]
-    assert system_message.role.value == "system"
-    assert "## Scenes" in system_message.content
-    assert "load that Skill" in system_message.content
-    assert "Do not discover or switch Scenes autonomously" in system_message.content
 
 
 async def test_scene_reminder_detects_already_invoked_bound_skill(
@@ -361,6 +478,7 @@ async def test_scene_reminder_detects_already_invoked_bound_skill(
             asset_key="skill_fault",
             name="fault_workflow",
             description="Troubleshoot faults",
+            content="Follow the fault investigation procedure.",
         )
     )
     scene_catalog = MemorySceneCatalog(
@@ -515,6 +633,7 @@ async def test_scene_reminder_omits_unbound_skill(
         "User-selected Scene:\n"
         "- Scene name: Private Scene\n"
         "- Scene entry path: /workspace/private/.scenes/Private Scene\n"
+        "This is the current Scene until the user selects another Scene.\n"
         "</system-reminder>"
     )
 
@@ -538,25 +657,23 @@ async def test_scene_shadowed_required_skill_key_remains_unbound(
         )
     )
 
-    preparation = await prepare_skill_turn(
-        metadata={},
-        invocation_target=InvocationTarget(
-            kind=InvocationTargetKind.SCENE,
-            resource_id="scene-review",
-            name="Review Scene",
-        ),
-        tool_context=ToolContext(
-            conversation_id="conversation-1",
-            run_id="run-1",
-            workspace=workspace,
-        ),
-        skill_catalog=skill_catalog,
-        scene_catalog=scene_catalog,
-        persisted_state=None,
-    )
-
-    reminder = preparation.messages[-1]["content"]
-    assert "Bound skill:" not in reminder
+    with pytest.raises(ValueError, match="no longer available"):
+        await prepare_skill_turn(
+            metadata={},
+            invocation_target=InvocationTarget(
+                kind=InvocationTargetKind.SCENE,
+                resource_id="scene-review",
+                name="Review Scene",
+            ),
+            tool_context=ToolContext(
+                conversation_id="conversation-1",
+                run_id="run-1",
+                workspace=workspace,
+            ),
+            skill_catalog=skill_catalog,
+            scene_catalog=scene_catalog,
+            persisted_state=None,
+        )
 
 
 async def test_scene_reminder_does_not_expand_description(
@@ -607,17 +724,31 @@ async def test_skill_registry_detects_capacity_without_silent_truncation() -> No
     assert catalog.requested_limits == [3]
 
 
-async def test_skill_registry_rejects_duplicate_subscriber_names() -> None:
+async def test_skill_registry_keeps_same_name_assets_and_uses_first_for_name_lookup() -> None:
     catalog = MemorySkillCatalog(
         SkillDocument(asset_key="private-review", name="review", description="Private"),
         SkillDocument(asset_key="shared-review", name="review", description="Shared"),
     )
 
-    with pytest.raises(
-        SkillCatalogContractError,
-        match="Authorized Skill catalog returned duplicate name: review",
-    ):
-        await SkillRegistry.load(catalog, max_visible_skills=10)
+    registry = await SkillRegistry.load(catalog, max_visible_skills=10)
+    assert [document.asset_key for document in registry.all()] == ["private-review"]
+    assert (await registry.get_skill("review")).asset_key == "private-review"
+    assert (await registry.get_skill_by_asset_key("shared-review")).asset_key == "shared-review"
+
+
+async def test_explicit_skill_asset_never_falls_back_to_a_same_named_asset() -> None:
+    catalog = MemorySkillCatalog(
+        SkillDocument(asset_key="visible", name="review", description="Visible")
+    )
+    with pytest.raises(ValueError, match="no longer available"):
+        await prepare_skill_turn(
+            metadata={},
+            invocation_target=InvocationTarget(kind="skill", resource_id="revoked", name="review"),
+            tool_context=ToolContext(conversation_id="c", run_id="r"),
+            skill_catalog=catalog,
+            scene_catalog=None,
+            persisted_state={},
+        )
 
 
 async def test_skill_registry_rejects_duplicate_subscriber_asset_keys() -> None:

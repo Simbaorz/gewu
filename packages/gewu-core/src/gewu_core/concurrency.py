@@ -5,10 +5,27 @@ from __future__ import annotations
 import asyncio
 import time
 from collections import deque
+from collections.abc import Awaitable
 from contextlib import AbstractAsyncContextManager
 from types import TracebackType
 
 from pydantic import BaseModel, ConfigDict
+
+
+async def finish_before_cancelling[T](operation: Awaitable[T]) -> T:
+    """Finish a critical operation despite cancellation, then propagate cancellation."""
+
+    task = asyncio.ensure_future(operation)
+    cancellation: asyncio.CancelledError | None = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+    result = task.result()
+    if cancellation is not None:
+        raise cancellation
+    return result
 
 
 class AsyncAdmissionCapacityExceededError(RuntimeError):
@@ -51,7 +68,7 @@ class _AdmissionLease(AbstractAsyncContextManager[None]):
         del exc_type, exc_value, traceback
         if not self._released:
             self._released = True
-            await self._limiter._release()
+            await self._limiter._release()  # noqa
 
 
 class FairAsyncCapacityLimiter:

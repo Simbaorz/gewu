@@ -16,6 +16,7 @@ from gewu_core.concurrency import (
     WeightedCapacityExceededError,
     WeightedCapacityLimiter,
     WeightedCapacityReservation,
+    finish_before_cancelling,
 )
 
 _PROVIDER_IMAGE_BLOCK_OVERHEAD_BYTES = 128
@@ -54,6 +55,29 @@ class ImageCapacityExceededError(RuntimeError):
     """Raised when one image turn cannot enter process memory capacity."""
 
 
+class EncodedImageReservation:
+    """Retain encoded/provider budgets while releasing read/validation scratch space early."""
+
+    def __init__(
+        self, raw: WeightedCapacityReservation, retained: Sequence[WeightedCapacityReservation]
+    ) -> None:
+        self._raw = raw
+        self._retained = tuple(retained)
+
+    async def release_raw(self) -> None:
+        await finish_before_cancelling(self._raw.release())
+
+    async def aclose(self) -> None:
+        await finish_before_cancelling(
+            _release_reservations((self._raw, *reversed(self._retained)))
+        )
+
+
+async def _release_reservations(reservations: Sequence[WeightedCapacityReservation]) -> None:
+    for reservation in reservations:
+        await reservation.release()
+
+
 class ImagePayloadManager:
     """Own process-local raw, encoded and provider-payload image budgets."""
 
@@ -80,6 +104,25 @@ class ImagePayloadManager:
             capacity=provider_payload_capacity_bytes,
             admission_timeout_seconds=admission_timeout_seconds,
         )
+
+    async def reserve_encoded_image(
+        self, *, raw_bytes: int, encoded_bytes: int, provider_payload_bytes: int
+    ) -> EncodedImageReservation:
+        """Admit already-encoded tool images before their loader performs network/CPU work."""
+
+        reservations: list[WeightedCapacityReservation] = []
+        try:
+            reservations.append(await self._encoded.acquire(encoded_bytes))
+            reservations.append(await self._provider_payload.acquire(provider_payload_bytes))
+            raw = await self._raw.acquire(raw_bytes)
+            return EncodedImageReservation(raw, reservations)
+        except BaseException as exc:
+            await finish_before_cancelling(_release_reservations(tuple(reversed(reservations))))
+            if isinstance(exc, WeightedCapacityExceededError):
+                raise ImageCapacityExceededError(
+                    "Agent image processing capacity is exhausted."
+                ) from exc
+            raise
 
     @asynccontextmanager
     async def prepare(
@@ -113,7 +156,7 @@ class ImagePayloadManager:
                     encoded = await run_cpu_task(_encode_image, data)
                 finally:
                     await asyncio.shield(raw_reservation.release())
-                data = b""
+                data = b""  # noqa
                 parts.append(
                     ContentPart.encoded_image(
                         mime_type=attachment.mime_type,

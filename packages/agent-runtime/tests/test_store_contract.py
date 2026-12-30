@@ -7,12 +7,15 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from pymysql.err import IntegrityError as PyMySQLIntegrityError
-from sqlalchemy import select
+from sqlalchemy import Select, event, select
+from sqlalchemy.dialects import mysql
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError as SqlAlchemyIntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.orm import Session
 
 from gewu_agent_runtime.adapters.mysql import SqlAlchemyRuntimeStore, create_schema
-from gewu_agent_runtime.adapters.mysql.models import (
+from gewu_agent_runtime.adapters.mysql.schema import (
     AttachmentRow,
     ConversationCompactionRow,
     ConversationMessageRow,
@@ -52,6 +55,12 @@ class _CommitThenRaiseSession(AsyncSession):
         raise RuntimeError("injected post-commit disconnect")
 
 
+class _RollbackThenRaiseSession(AsyncSession):
+    async def commit(self) -> None:
+        await self.rollback()
+        raise RuntimeError("injected disconnect without COMMIT")
+
+
 class _FailingFlushSession(AsyncSession):
     """Fail before COMMIT while pending attachment metadata is still reversible."""
 
@@ -77,6 +86,378 @@ async def runtime_store(request: pytest.FixtureRequest) -> AsyncIterator[Runtime
         protected_payload_cipher=JsonSecretCipher("runtime-store-contract-key"),
     )
     await engine.dispose()
+
+
+async def test_child_creation_recovers_a_lost_commit_acknowledgement(
+    principal: PrincipalRef,
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    await create_schema(engine)
+    store = SqlAlchemyRuntimeStore(async_sessionmaker(engine, expire_on_commit=False))
+    try:
+        parent = await store.create_conversation(Conversation(owner=principal))
+        run = await store.create_run(
+            AgentRun(conversation_id=parent.conversation_id, invoker=principal)
+        )
+        await store.transition_run(
+            run.run_id, expected=[AgentRunStatus.PENDING], status=AgentRunStatus.RUNNING
+        )
+        (message,) = await store.append_messages(
+            parent.conversation_id,
+            [
+                NewConversationMessage(
+                    role=MessageRole.ASSISTANT, kind=MessageKind.TOOL_USE, run_id=run.run_id
+                )
+            ],
+        )
+        child = Conversation(
+            owner=principal,
+            conversation_type="subagent",
+            parent_conversation_id=parent.conversation_id,
+        )
+        proposed = AgentRun(
+            conversation_id=child.conversation_id,
+            invoker=principal,
+            parent_run_id=run.run_id,
+            parent_tool_message_id=message.message_id,
+        )
+
+        def lose_ack(session):
+            raise RuntimeError("injected acknowledgement loss after COMMIT")
+
+        event.listen(Session, "after_commit", lose_ack, once=True)
+        try:
+            started = await store.create_subagent_run(child, proposed)
+        finally:
+            event.remove(Session, "after_commit", lose_ack)
+        assert started.run_id == proposed.run_id
+        assert started.status is AgentRunStatus.RUNNING
+        assert await store.get_subagent_run(run.run_id, message.message_id) == started
+        assert (await store.get_conversation(child.conversation_id)).active_run_id == started.run_id
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "parent_status",
+    [AgentRunStatus.FAILED, AgentRunStatus.CANCELLED, AgentRunStatus.COMPLETED, None],
+)
+async def test_orphan_child_reconciliation_preserves_active_and_completed_runs(
+    runtime_store: RuntimeStore, principal: PrincipalRef, parent_status: AgentRunStatus | None
+) -> None:
+    parent = await runtime_store.create_conversation(Conversation(owner=principal))
+    run = await runtime_store.create_run(
+        AgentRun(conversation_id=parent.conversation_id, invoker=principal)
+    )
+    await runtime_store.transition_run(
+        run.run_id, expected=[AgentRunStatus.PENDING], status=AgentRunStatus.RUNNING
+    )
+    children = []
+    for _ in range(2):
+        (message,) = await runtime_store.append_messages(
+            parent.conversation_id,
+            [
+                NewConversationMessage(
+                    role=MessageRole.ASSISTANT, kind=MessageKind.TOOL_USE, run_id=run.run_id
+                )
+            ],
+        )
+        child = Conversation(
+            owner=principal,
+            conversation_type="subagent",
+            parent_conversation_id=parent.conversation_id,
+        )
+        children.append(
+            await runtime_store.create_subagent_run(
+                child,
+                AgentRun(
+                    conversation_id=child.conversation_id,
+                    invoker=principal,
+                    parent_run_id=run.run_id,
+                    parent_tool_message_id=message.message_id,
+                ),
+            )
+        )
+    await runtime_store.transition_run(
+        children[0].run_id, expected=[AgentRunStatus.RUNNING], status=AgentRunStatus.COMPLETED
+    )
+    assert await runtime_store.reconcile_subagent_runs(parent.conversation_id) == 0
+    assert (await runtime_store.get_run(children[1].run_id)).status is AgentRunStatus.RUNNING
+    replacement = None
+    if parent_status is None:
+        replacement = await runtime_store.create_run(
+            AgentRun(conversation_id=parent.conversation_id, invoker=principal)
+        )
+        await runtime_store.transition_run(
+            replacement.run_id,
+            expected=[AgentRunStatus.PENDING],
+            status=AgentRunStatus.RUNNING,
+            expected_active_run_id=run.run_id,
+        )
+    else:
+        await runtime_store.transition_run(
+            run.run_id, expected=[AgentRunStatus.RUNNING], status=parent_status
+        )
+    assert await runtime_store.reconcile_subagent_runs(parent.conversation_id) == 1
+    assert await runtime_store.reconcile_subagent_runs(parent.conversation_id) == 0
+    assert (await runtime_store.get_run(children[0].run_id)).status is AgentRunStatus.COMPLETED
+    orphan = await runtime_store.get_run(children[1].run_id)
+    assert orphan.status is AgentRunStatus.CANCELLED
+    assert orphan.error_code == "parent_run_ended" and orphan.finished_at is not None
+    assert (await runtime_store.get_conversation(orphan.conversation_id)).active_run_id is None
+    if replacement is not None:
+        assert (
+            await runtime_store.get_conversation(parent.conversation_id)
+        ).active_run_id == replacement.run_id
+
+
+async def test_reconciliation_recovers_older_generations_without_touching_live_children(
+    runtime_store: RuntimeStore, principal: PrincipalRef
+) -> None:
+    async def start_parent(conversation, previous=None):
+        run = await runtime_store.create_run(
+            AgentRun(conversation_id=conversation.conversation_id, invoker=principal)
+        )
+        return await runtime_store.transition_run(
+            run.run_id,
+            expected=[AgentRunStatus.PENDING],
+            status=AgentRunStatus.RUNNING,
+            expected_active_run_id=previous,
+        )
+
+    async def start_child(conversation, run):
+        (message,) = await runtime_store.append_messages(
+            conversation.conversation_id,
+            [
+                NewConversationMessage(
+                    role=MessageRole.ASSISTANT, kind=MessageKind.TOOL_USE, run_id=run.run_id
+                )
+            ],
+        )
+        child = Conversation(
+            owner=principal,
+            conversation_type="subagent",
+            parent_conversation_id=conversation.conversation_id,
+        )
+        return await runtime_store.create_subagent_run(
+            child,
+            AgentRun(
+                conversation_id=child.conversation_id,
+                invoker=principal,
+                parent_run_id=run.run_id,
+                parent_tool_message_id=message.message_id,
+            ),
+        )
+
+    conversation = await runtime_store.create_conversation(Conversation(owner=principal))
+    first = await start_parent(conversation)
+    completed = await start_child(conversation, first)
+    await runtime_store.transition_run(
+        completed.run_id, expected=[AgentRunStatus.RUNNING], status=AgentRunStatus.COMPLETED
+    )
+    oldest = await start_child(conversation, first)
+    second = await start_parent(conversation, first.run_id)
+    older = await start_child(conversation, second)
+    current = await start_parent(conversation, second.run_id)
+    live = await start_child(conversation, current)
+    unrelated = await runtime_store.create_conversation(Conversation(owner=principal))
+    unrelated_parent = await start_parent(unrelated)
+    unrelated_child = await start_child(unrelated, unrelated_parent)
+    # Even an orphan in another conversation must remain outside this cleanup.
+    await runtime_store.transition_run(
+        unrelated_parent.run_id, expected=[AgentRunStatus.RUNNING], status=AgentRunStatus.FAILED
+    )
+
+    select_statements: list[str] = []
+
+    def record_select(_connection, clause_element, _multiparams, _params, _execution_options):
+        if isinstance(clause_element, Select):
+            select_statements.append(str(clause_element.compile(dialect=mysql.dialect())))
+
+    event.listen(Engine, "before_execute", record_select)
+    try:
+        assert await runtime_store.reconcile_subagent_runs(conversation.conversation_id) == 2
+    finally:
+        event.remove(Engine, "before_execute", record_select)
+
+    if isinstance(runtime_store, SqlAlchemyRuntimeStore):
+        assert len(select_statements) == 5
+        assert [sql.endswith("FOR UPDATE") for sql in select_statements] == [
+            False,
+            True,
+            False,
+            True,
+            True,
+        ]
+        assert "FROM agent_conversation" in select_statements[3]
+        assert "FROM agent_run" in select_statements[4]
+    assert await runtime_store.reconcile_subagent_runs(conversation.conversation_id) == 0
+    for orphan in (oldest, older):
+        stored = await runtime_store.get_run(orphan.run_id)
+        assert stored.status is AgentRunStatus.CANCELLED
+        assert stored.error_code == "parent_run_ended"
+        assert (await runtime_store.get_conversation(orphan.conversation_id)).active_run_id is None
+    assert (await runtime_store.get_run(completed.run_id)).status is AgentRunStatus.COMPLETED
+    for untouched in (live, unrelated_child):
+        assert (await runtime_store.get_run(untouched.run_id)).status is AgentRunStatus.RUNNING
+        assert (
+            await runtime_store.get_conversation(untouched.conversation_id)
+        ).active_run_id == untouched.run_id
+    assert (
+        await runtime_store.get_conversation(conversation.conversation_id)
+    ).active_run_id == current.run_id
+
+
+async def test_child_creation_does_not_treat_a_rolled_back_commit_as_success(
+    principal: PrincipalRef,
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    await create_schema(engine)
+    store = SqlAlchemyRuntimeStore(async_sessionmaker(engine, expire_on_commit=False))
+    try:
+        parent = await store.create_conversation(Conversation(owner=principal))
+        run = await store.create_run(
+            AgentRun(conversation_id=parent.conversation_id, invoker=principal)
+        )
+        await store.transition_run(
+            run.run_id, expected=[AgentRunStatus.PENDING], status=AgentRunStatus.RUNNING
+        )
+        (message,) = await store.append_messages(
+            parent.conversation_id,
+            [
+                NewConversationMessage(
+                    role=MessageRole.ASSISTANT, kind=MessageKind.TOOL_USE, run_id=run.run_id
+                )
+            ],
+        )
+        child = Conversation(
+            owner=principal,
+            conversation_type="subagent",
+            parent_conversation_id=parent.conversation_id,
+        )
+        proposed = AgentRun(
+            conversation_id=child.conversation_id,
+            invoker=principal,
+            parent_run_id=run.run_id,
+            parent_tool_message_id=message.message_id,
+        )
+        faulted = SqlAlchemyRuntimeStore(
+            async_sessionmaker(engine, class_=_RollbackThenRaiseSession, expire_on_commit=False)
+        )
+        with pytest.raises(CommitOutcomeUnknownError):
+            await faulted.create_subagent_run(child, proposed)
+        assert await store.get_subagent_run(run.run_id, message.message_id) is None
+        assert await store.get_conversation(child.conversation_id) is None
+        assert (await store.create_subagent_run(child, proposed)).run_id == proposed.run_id
+    finally:
+        await engine.dispose()
+
+
+async def test_child_run_is_atomic_isolated_and_parent_scoped(
+    runtime_store: RuntimeStore, principal: PrincipalRef
+) -> None:
+    parent = await runtime_store.create_conversation(Conversation(owner=principal))
+    run = await runtime_store.create_run(
+        AgentRun(conversation_id=parent.conversation_id, invoker=principal)
+    )
+    await runtime_store.transition_run(
+        run.run_id, expected=[AgentRunStatus.PENDING], status=AgentRunStatus.RUNNING
+    )
+    (call,) = await runtime_store.append_messages(
+        parent.conversation_id,
+        [
+            NewConversationMessage(
+                role=MessageRole.ASSISTANT, kind=MessageKind.TOOL_USE, run_id=run.run_id
+            )
+        ],
+    )
+    child = Conversation(
+        owner=principal, conversation_type="subagent", parent_conversation_id=parent.conversation_id
+    )
+    child_run = AgentRun(
+        conversation_id=child.conversation_id,
+        invoker=principal,
+        parent_run_id=run.run_id,
+        parent_tool_message_id=call.message_id,
+    )
+    started = await runtime_store.create_subagent_run(child, child_run)
+    assert started.status is AgentRunStatus.RUNNING
+    assert await runtime_store.get_subagent_run(run.run_id, call.message_id) == started
+    assert await runtime_store.get_subagent_run("different-parent", call.message_id) is None
+    assert (
+        await runtime_store.get_conversation(child.conversation_id)
+    ).active_run_id == started.run_id
+    assert (await runtime_store.list_conversations(principal)).items == (
+        await runtime_store.get_conversation(parent.conversation_id),
+    )
+    await runtime_store.append_messages_for_run(
+        started.run_id,
+        [
+            NewConversationMessage(
+                role=MessageRole.USER,
+                kind=MessageKind.INPUT,
+                content="child task",
+                run_id=started.run_id,
+            )
+        ],
+    )
+    assert len(await runtime_store.list_messages(parent.conversation_id)) == 1
+    assert (await runtime_store.get_run(started.run_id)).parent_tool_message_id == call.message_id
+    duplicate = child.model_copy(update={"conversation_id": "duplicate"})
+    with pytest.raises(ConcurrentWriteError):
+        await runtime_store.create_subagent_run(
+            duplicate,
+            child_run.model_copy(update={"run_id": "duplicate", "conversation_id": "duplicate"}),
+        )
+    assert await runtime_store.get_conversation("duplicate") is None
+    await runtime_store.transition_run(
+        run.run_id, expected=[AgentRunStatus.RUNNING], status=AgentRunStatus.CANCELLED
+    )
+    with pytest.raises(ConcurrentWriteError):
+        await runtime_store.create_subagent_run(
+            duplicate,
+            child_run.model_copy(update={"run_id": "duplicate", "conversation_id": "duplicate"}),
+        )
+    assert await runtime_store.get_conversation("duplicate") is None
+
+
+@pytest.mark.parametrize("invalid", ["owner", "invoker", "message", "parent_run"])
+async def test_child_run_rejects_cross_scope_and_unrelated_tool_messages(
+    runtime_store: RuntimeStore, principal: PrincipalRef, invalid: str
+) -> None:
+    parent = await runtime_store.create_conversation(Conversation(owner=principal))
+    run = await runtime_store.create_run(
+        AgentRun(conversation_id=parent.conversation_id, invoker=principal)
+    )
+    await runtime_store.transition_run(
+        run.run_id, expected=[AgentRunStatus.PENDING], status=AgentRunStatus.RUNNING
+    )
+    (call,) = await runtime_store.append_messages(
+        parent.conversation_id,
+        [
+            NewConversationMessage(
+                role=MessageRole.USER,
+                kind=MessageKind.INPUT if invalid == "message" else MessageKind.TOOL_USE,
+                run_id=run.run_id,
+            )
+        ],
+    )
+    stranger = principal.model_copy(update={"subscriber_id": "another-subscriber"})
+    child = Conversation(
+        owner=stranger if invalid == "owner" else principal,
+        conversation_type="subagent",
+        parent_conversation_id=parent.conversation_id,
+    )
+    child_run = AgentRun(
+        conversation_id=child.conversation_id,
+        invoker=stranger if invalid == "invoker" else principal,
+        parent_run_id="unrelated" if invalid == "parent_run" else run.run_id,
+        parent_tool_message_id=call.message_id,
+    )
+    with pytest.raises(ConcurrentWriteError):
+        await runtime_store.create_subagent_run(child, child_run)
+    assert await runtime_store.get_conversation(child.conversation_id) is None
+    assert await runtime_store.get_run(child_run.run_id) is None
 
 
 async def test_stored_tool_response_groups_survive_paged_history(
@@ -752,11 +1133,10 @@ async def test_chat_attachment_repository_finds_only_cleanup_candidates(
 
     assert {value.attachment_id for value in candidates} == {
         "old-orphan",
-        "archived-media",
     }
     await runtime_store.mark_attachments_deleted(tuple(value.attachment_id for value in candidates))
     assert await runtime_store.get_active_attachment("old-orphan", principal) is None
-    assert await runtime_store.get_active_attachment("archived-media", principal) is None
+    assert await runtime_store.get_active_attachment("archived-media", principal) is not None
     assert await runtime_store.get_active_attachment("persisted", principal) is not None
     assert await runtime_store.get_active_attachment("recent-orphan", principal) is not None
     assert await runtime_store.get_active_attachment("wrong-backend", principal) is not None
@@ -1193,6 +1573,117 @@ async def test_store_lists_owner_conversations_with_stable_cursor(
         "c3",
     }
     assert with_archived.total == 4
+
+
+async def test_store_filters_conversations_by_directory_columns_and_time_bounds(
+    runtime_store: RuntimeStore,
+    principal: PrincipalRef,
+) -> None:
+    t1 = datetime(2026, 12, 1, 10, 0, tzinfo=UTC)
+    t2 = datetime(2026, 12, 2, 10, 0, tzinfo=UTC)
+    t3 = datetime(2026, 12, 3, 10, 0, tzinfo=UTC)
+    rows = (
+        Conversation(
+            conversation_id="c-expert-a",
+            owner=principal,
+            outer_conversation_id="grp-1",
+            owner_display_name="Alice",
+            actor_role="expert",
+            agent_key="agent_a",
+            org_level_1="SYS",
+            org_level_2="BJ",
+            org_level_3="BJ01",
+            title="First",
+            updated_at=t1,
+        ),
+        Conversation(
+            conversation_id="c-expert-b",
+            owner=principal,
+            outer_conversation_id="grp-2",
+            owner_display_name="Alice",
+            actor_role="expert",
+            agent_key="agent_b",
+            org_level_1="SYS",
+            org_level_2="BJ",
+            org_level_3="BJ01",
+            title="Second",
+            updated_at=t2,
+        ),
+        Conversation(
+            conversation_id="c-expert-archived",
+            owner=principal,
+            outer_conversation_id="grp-3",
+            owner_display_name="Alice",
+            actor_role="expert",
+            agent_key="agent_a",
+            org_level_1="SYS",
+            org_level_2="BJ",
+            org_level_3="BJ01",
+            status=ConversationStatus.ARCHIVED,
+            title="Archived",
+            updated_at=t3,
+        ),
+        Conversation(
+            conversation_id="c-user-a",
+            owner=principal,
+            outer_conversation_id="grp-4",
+            owner_display_name="Alice",
+            actor_role="user",
+            agent_key="agent_a",
+            org_level_1="SYS",
+            org_level_2="SH",
+            org_level_3="SH01",
+            title="Frontline",
+            updated_at=t3,
+        ),
+    )
+    for row in rows:
+        await runtime_store.create_conversation(row)
+
+    loaded = await runtime_store.get_conversation("c-expert-a")
+    assert loaded is not None
+    assert loaded.outer_conversation_id == "grp-1"
+    assert loaded.owner_display_name == "Alice"
+    assert loaded.actor_role == "expert"
+    assert loaded.agent_key == "agent_a"
+    assert (loaded.org_level_1, loaded.org_level_2, loaded.org_level_3) == ("SYS", "BJ", "BJ01")
+
+    by_agent = await runtime_store.list_conversations(
+        principal,
+        status=ConversationStatus.ACTIVE,
+        actor_role="expert",
+        agent_key="agent_a",
+        org_level_1="SYS",
+        org_level_2="BJ",
+        org_level_3="BJ01",
+    )
+    assert [item.conversation_id for item in by_agent.items] == ["c-expert-a"]
+    assert by_agent.total == 1
+
+    archived_only = await runtime_store.list_conversations(
+        principal,
+        status=ConversationStatus.ARCHIVED,
+        actor_role="expert",
+    )
+    assert [item.conversation_id for item in archived_only.items] == ["c-expert-archived"]
+
+    bounded = await runtime_store.list_conversations(
+        principal,
+        status=ConversationStatus.ACTIVE,
+        actor_role="expert",
+        updated_after=t2,
+        updated_before=t2,
+    )
+    assert [item.conversation_id for item in bounded.items] == ["c-expert-b"]
+
+    updated = await runtime_store.update_conversation(
+        "c-expert-a",
+        title="Renamed",
+        owner_display_name="Alice Updated",
+    )
+    assert updated is not None
+    assert updated.title == "Renamed"
+    assert updated.owner_display_name == "Alice Updated"
 
 
 async def test_store_updates_conversation_and_loads_latest_run(

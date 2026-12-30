@@ -56,7 +56,6 @@ class AskOutput(BaseModel):
 @tool(
     name="ask_user",
     category="interaction",
-    retry_on_failure=False,
     persistence_policy=PersistencePolicy.NONE,
 )
 def ask_user(
@@ -95,13 +94,9 @@ def ask_user(
             `multiSelect` controls whether multiple selections are allowed.
 
     Returns:
-        dict with:
-            - answers: Mapping question text to selected label or labels.
-            - annotations: Empty dict, reserved for future use.
-            - metadata: Optional metadata dict.
-            - error: Error message if failed, empty on success.
-
-        If `multiSelect` is true, the answer value is a list of labels.
+        A JSON object with answers, annotations, metadata and error.
+        answers maps question text to selected labels; a multiSelect answer
+        is a list of labels instead of a single label.
     """
 
     parsed_questions = _parse_questions(questions)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import tempfile
 from collections.abc import AsyncIterator
@@ -12,6 +13,7 @@ from typing import BinaryIO
 from fastapi import HTTPException, Request, UploadFile
 
 from gewu_core import WeightedCapacityExceededError
+from gewu_core.concurrency import finish_before_cancelling
 from gewu_core.file_tasks import FileTaskLane, run_file_task
 from gewu_core.http.io_capacity import get_upload_ingress_controller
 from gewu_core.runtime_temp import runtime_temp_subdir
@@ -119,15 +121,11 @@ async def stream_limited_request_file(
                     wait_on_cancel=True,
                 )
         finally:
-            await run_file_task(target.close, lane=FileTaskLane.BULK, wait_on_cancel=True)
+            # Finish cleanup even when the queue that admitted the upload is now full.
+            await finish_before_cancelling(asyncio.to_thread(target.close))
         yield path
     finally:
-        await run_file_task(
-            path.unlink,
-            missing_ok=True,
-            lane=FileTaskLane.BULK,
-            wait_on_cancel=True,
-        )
+        await finish_before_cancelling(asyncio.to_thread(path.unlink, missing_ok=True))
 
 
 def _open_upload_temp_file(prefix: str) -> tuple[Path, BinaryIO]:

@@ -36,7 +36,14 @@ class RuntimeStore(Protocol):
         owner: PrincipalRef,
         *,
         include_archived: bool = False,
+        status: ConversationStatus | None = None,
+        actor_role: str | None = None,
+        agent_key: str | None = None,
+        org_level_1: str | None = None,
+        org_level_2: str | None = None,
+        org_level_3: str | None = None,
         updated_after: datetime | None = None,
+        updated_before: datetime | None = None,
         before_updated_at: datetime | None = None,
         before_conversation_id: str = "",
         limit: int = 30,
@@ -49,6 +56,7 @@ class RuntimeStore(Protocol):
         *,
         title: str | None = None,
         status: ConversationStatus | None = None,
+        owner_display_name: str | None = None,
     ) -> Conversation | None:
         """Update mutable conversation fields when the row exists."""
 
@@ -59,8 +67,9 @@ class RuntimeStore(Protocol):
         expected_values: Mapping[str, Any],
         set_values: Mapping[str, Any],
         remove_keys: Sequence[str] = (),
+        title: str | None = None,
     ) -> Conversation | None:
-        """Patch metadata only while all expected top-level values still match."""
+        """Patch metadata (and optionally title) only while all expected top-level values still match."""
 
     async def create_attachment(self, attachment: StoredAttachment) -> StoredAttachment:
         """Persist one attachment reference owned by a conversation principal."""
@@ -89,7 +98,7 @@ class RuntimeStore(Protocol):
         storage_backend: str,
         limit: int,
     ) -> tuple[StoredAttachment, ...]:
-        """Load active orphaned or archived-conversation attachment references."""
+        """Load active orphaned unsubmitted attachment references."""
 
     async def mark_attachments_deleted(self, attachment_ids: Sequence[str]) -> None:
         """Mark active attachment references deleted."""
@@ -146,6 +155,20 @@ class RuntimeStore(Protocol):
     ) -> tuple[ConversationMessage, ...]:
         """Load the newest bounded suffix in ascending order."""
 
+    async def create_subagent_run(self, conversation: Conversation, run: AgentRun) -> AgentRun:
+        """Atomically create and claim a child of an active, persisted tool call."""
+        ...
+
+    async def get_subagent_run(
+        self, parent_run_id: str, parent_tool_message_id: str
+    ) -> AgentRun | None:
+        """Find a child only under its exact parent run and persisted tool message."""
+        ...
+
+    async def reconcile_subagent_runs(self, parent_conversation_id: str) -> int:
+        """Reconcile all generations of orphan children within one parent conversation."""
+        ...
+
     async def create_run(self, run: AgentRun) -> AgentRun:
         """Persist a run or return its exact idempotent predecessor."""
 
@@ -164,6 +187,7 @@ class RuntimeStore(Protocol):
         error_code: str = "",
         error_message: str = "",
         expected_active_run_id: str | None = None,
+        model_snapshot: dict[str, Any] | None = None,
     ) -> AgentRun:
         """Compare-and-set a run lifecycle transition and its ownership marker."""
 
@@ -248,6 +272,7 @@ class RuntimeStore(Protocol):
         message: NewConversationMessage,
         error_code: str,
         error_message: str,
+        conversation_id: str | None = None,
     ) -> AgentRun | None:
         """Atomically record a synthetic result and cancel one exact waiting Ask."""
 

@@ -23,7 +23,7 @@ from gewu_agent_runtime.builtins.files import (
     FileToolDescriptionProfile,
     build_file_tools,
 )
-from gewu_agent_runtime.tools import Tool, ToolContext
+from gewu_agent_runtime.tools import Tool, ToolContext, ToolRuntimeBindings
 from gewu_agent_runtime.workspace import (
     AccessMode,
     InMemoryWorkspaceBackend,
@@ -65,6 +65,36 @@ async def _execute(tool_value: Tool, runtime: ToolContext, **arguments: Any) -> 
     return {**result.output_payload(), "_is_error": result.is_error}
 
 
+@pytest.mark.parametrize("use_bindings", [False, True])
+@pytest.mark.parametrize(
+    "name,arguments",
+    [
+        ("read", {"file_path": "notes.txt"}),
+        ("write", {"file_path": "notes.txt", "content": "new"}),
+        ("append", {"file_path": "notes.txt", "content": "more"}),
+        ("edit", {"file_path": "notes.txt", "old_string": "old", "new_string": "new"}),
+        ("delete", {"path": "notes.txt"}),
+        ("list", {}),
+        ("glob", {"pattern": "*.txt"}),
+        ("grep", {"pattern": "word", "path": "."}),
+    ],
+)
+async def test_file_tools_report_missing_workspace(
+    name: str, arguments: dict[str, Any], use_bindings: bool
+) -> None:
+    context = (
+        ToolRuntimeBindings().create_context(conversation_id="c", run_id="r")
+        if use_bindings
+        else ToolContext(conversation_id="c", run_id="r")
+    )
+    tool_value = next(value for value in build_file_tools() if value.name == name)
+
+    result = await tool_value.execute(arguments, context)
+
+    assert result.is_error
+    assert result.output_payload()["error"] == "No workspace configured."
+
+
 def test_file_tool_schema_exposes_context_but_hides_runtime() -> None:
     properties = grep.input_schema["properties"]
 
@@ -77,6 +107,7 @@ def test_file_tool_schema_exposes_context_but_hides_runtime() -> None:
         "count",
     ]
     assert grep.input_schema["additionalProperties"] is False
+    assert grep.input_schema["required"] == ["pattern", "path"]
     assert read.input_schema["required"] == ["file_path"]
 
 
@@ -98,6 +129,7 @@ def test_file_tool_language_can_be_bound_to_an_arbitrary_subscriber_workspace() 
     assert "`/knowledge/personal`" in tools["read"].description
     assert "/knowledge/company" in tools["list"].description
     assert "/knowledge/company/docs/*.md" in tools["glob"].description
+    assert "/knowledge/personal" in tools["grep"].input_schema["properties"]["path"]["description"]
     assert "/workspace/private" not in "\n".join(value.description for value in tools.values())
 
 
@@ -517,6 +549,165 @@ async def test_edit_after_partial_read_preserves_unread_content() -> None:
     assert await workspace.read_text("long.md") == "first\nSECOND\nthird\n"
 
 
+@pytest.mark.parametrize("replace_all", [False, True])
+@pytest.mark.parametrize("new_string", ["", "X"])
+async def test_edit_rejects_empty_old_string_without_modifying_file(
+    replace_all: bool,
+    new_string: str,
+) -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("empty-pattern.txt", "ab\n")
+    runtime = _runtime(workspace)
+    await _execute(read, runtime, file_path="empty-pattern.txt")
+    result = await _execute(
+        edit,
+        runtime,
+        file_path="empty-pattern.txt",
+        old_string="",
+        new_string=new_string,
+        replace_all=replace_all,
+    )
+    assert result["_is_error"]
+    assert "old_string" in result["error"] and "empty" in result["error"]
+    assert await workspace.read_text("empty-pattern.txt") == "ab\n"
+
+
+@pytest.mark.parametrize(
+    "text,old,new,file_limit,total_limit,other,error",
+    [
+        ("a\n" * 200, "a", "b" * 128, 1024, None, "", "Text file exceeds"),
+        ("甲甲", "甲", "乙乙", 10, None, "", "Text file exceeds"),
+        ("abcdef", "abc", "12345", None, 10, "more", "Workspace size limit"),
+    ],
+    ids=["amplification", "utf8-bytes", "workspace-quota"],
+)
+async def test_edit_checks_capacity_before_allocating_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    text: str,
+    old: str,
+    new: str,
+    file_limit: int | None,
+    total_limit: int | None,
+    other: str,
+    error: str,
+) -> None:
+    backend = LocalWorkspaceBackend(
+        tmp_path,
+        max_file_bytes=file_limit,
+        max_total_bytes=total_limit,
+    )
+    workspace = WorkspaceSession(
+        [
+            WorkspaceMount(
+                mount_id="private",
+                mount_path="/workspace/private",
+                access_mode=AccessMode.READ_WRITE,
+                backend=backend,
+            )
+        ],
+        default_root="/workspace/private",
+    )
+    await workspace.write_text("target.txt", text)
+    if other:
+        await workspace.write_text("other.txt", other)
+    runtime = _runtime(workspace)
+    await _execute(read, runtime, file_path="target.txt", limit=1)
+    original_read = workspace.read_text_with_metadata
+    replacements: list[bool] = []
+
+    class AllocationGuard(str):
+        def replace(self, old: str, new: str, count: int = -1, /) -> str:
+            replacements.append(True)
+            raise AssertionError("Replacement allocated before capacity check.")
+
+    async def tracked_read(path: str, *, encoding: str = "utf-8"):
+        entry, content = await original_read(path, encoding=encoding)
+        return entry, AllocationGuard(content)
+
+    monkeypatch.setattr(workspace, "read_text_with_metadata", tracked_read)
+    result = await _execute(
+        edit,
+        runtime,
+        file_path="target.txt",
+        old_string=old,
+        new_string=new,
+        replace_all=True,
+    )
+    assert result["_is_error"]
+    assert error in result["error"]
+    assert not replacements
+    assert await workspace.read_text("target.txt") == text
+
+
+@pytest.mark.parametrize(
+    "text,old,new,replace_all,expected",
+    [
+        ("甲甲", "甲", "乙", True, "乙乙"),
+        ("aaaaaa", "a", "", True, ""),
+        ("ab", "b", "ccccc", False, "accccc"),
+    ],
+)
+async def test_edit_size_preflight_preserves_valid_boundary_and_shrinking_edits(
+    tmp_path: Path,
+    text: str,
+    old: str,
+    new: str,
+    replace_all: bool,
+    expected: str,
+) -> None:
+    workspace = WorkspaceSession(
+        [
+            WorkspaceMount(
+                mount_id="private",
+                mount_path="/workspace/private",
+                access_mode=AccessMode.READ_WRITE,
+                backend=LocalWorkspaceBackend(tmp_path, max_file_bytes=6),
+            )
+        ],
+        default_root="/workspace/private",
+    )
+    await workspace.write_text("target.txt", text)
+    runtime = _runtime(workspace)
+    await _execute(read, runtime, file_path="target.txt")
+    result = await _execute(
+        edit,
+        runtime,
+        file_path="target.txt",
+        old_string=old,
+        new_string=new,
+        replace_all=replace_all,
+    )
+    assert not result["_is_error"]
+    assert await workspace.read_text("target.txt") == expected
+
+
+async def test_delete_symlink_preserves_target_and_target_read_state(tmp_path: Path) -> None:
+    workspace = WorkspaceSession(
+        [
+            WorkspaceMount(
+                mount_id="private",
+                mount_path="/workspace/private",
+                access_mode=AccessMode.READ_WRITE,
+                backend=LocalWorkspaceBackend(tmp_path),
+            )
+        ],
+        default_root="/workspace/private",
+    )
+    await workspace.write_text("target.txt", "keep")
+    (tmp_path / "alias.txt").symlink_to(tmp_path / "target.txt")
+    runtime = _runtime(workspace)
+    await _execute(read, runtime, file_path="target.txt")
+    await _execute(read, runtime, file_path="alias.txt")
+    result = await _execute(delete, runtime, path="alias.txt")
+    assert not result["_is_error"]
+    assert result["file_path"] == "/workspace/private/alias.txt"
+    assert not (tmp_path / "alias.txt").is_symlink()
+    assert await workspace.read_text("target.txt") == "keep"
+    assert not runtime.file_state_cache.has("/workspace/private/alias.txt")
+    assert runtime.file_state_cache.has("/workspace/private/target.txt")
+
+
 async def test_read_dedup_uses_backend_version_as_content_authority() -> None:
     backend = _MutableSameVersionBackend()
     workspace = WorkspaceSession(
@@ -556,6 +747,301 @@ async def test_glob_is_recursive_sorted_and_bounded_to_100_results() -> None:
     assert result["filenames"][0] == "/workspace/private/docs/000.md"
 
 
+async def test_glob_preserves_relative_and_absolute_pattern_search_roots() -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("docs/a.md", "a")
+    runtime = _runtime(workspace)
+    for arguments in (
+        {"pattern": "docs/**/*.md"},
+        {"pattern": "/workspace/private/docs/**/*.md"},
+        {"pattern": "**/*.md", "path": "docs"},
+    ):
+        result = await _execute(glob, runtime, **arguments)
+        assert result["filenames"] == ["/workspace/private/docs/a.md"]
+        assert not result["_is_error"]
+
+    shared = InMemoryWorkspaceBackend()
+    await shared.write_bytes("policy.md", b"shared")
+    workspace = WorkspaceSession(
+        [
+            *workspace.mounts,
+            WorkspaceMount(
+                mount_id="shared",
+                mount_path="/knowledge/shared",
+                access_mode=AccessMode.READ_ONLY,
+                backend=shared,
+            ),
+        ],
+        default_root=workspace.default_root,
+    )
+    runtime = _runtime(workspace)
+    result = await _execute(glob, runtime, pattern="/knowledge/shared/**/*.md")
+    assert result["filenames"] == ["/knowledge/shared/policy.md"]
+    conflicting = await _execute(
+        glob,
+        runtime,
+        pattern="/knowledge/shared/**/*.md",
+        path="/workspace/private",
+    )
+    assert conflicting["_is_error"]
+    assert conflicting["filenames"] == []
+
+
+async def test_glob_invalid_pattern_returns_its_normal_error_contract() -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("a.txt", "a")
+    result = await _execute(glob, _runtime(workspace), pattern="[z-a].txt")
+    assert result["_is_error"]
+    assert result["filenames"] == []
+    assert result["num_files"] == 0
+    assert result["error"].startswith("Invalid glob pattern")
+
+
+async def test_glob_repeated_wildcards_do_not_require_backtracking() -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("a" * 60, "content")
+    result = await _execute(glob, _runtime(workspace), pattern="*a" * 30 + "b")
+    assert not result["_is_error"]
+    assert result["filenames"] == []
+
+
+@pytest.mark.parametrize("mode", ["files_with_matches", "count", "content"])
+async def test_grep_multiline_matches_unicode_spans_and_marks_context(mode: str) -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("policy.txt", "before\n政策甲\n政策乙\nafter\n")
+    result = await _execute(
+        grep,
+        _runtime(workspace),
+        pattern="政策甲.*政策乙",
+        path="policy.txt",
+        multiline=True,
+        output_mode=mode,
+        context=1,
+    )
+    assert not result["_is_error"]
+    if mode == "files_with_matches":
+        assert result["filenames"] == ["/workspace/private/policy.txt"]
+    elif mode == "count":
+        assert result["content"] == "/workspace/private/policy.txt: 2"
+        assert result["num_matches"] == 2
+    else:
+        assert result["content"] == "\n".join(
+            [
+                "/workspace/private/policy.txt-1: before",
+                "/workspace/private/policy.txt:2: 政策甲",
+                "/workspace/private/policy.txt:3: 政策乙",
+                "/workspace/private/policy.txt-4: after",
+            ]
+        )
+
+
+async def test_grep_multiline_counts_each_matched_line_once() -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("a.txt", "甲甲\n乙\n")
+    result = await _execute(
+        grep,
+        _runtime(workspace),
+        pattern="甲|乙",
+        path="a.txt",
+        multiline=True,
+        output_mode="count",
+    )
+    assert result["num_matches"] == 2
+
+
+@pytest.mark.parametrize("mode", ["files_with_matches", "count", "content"])
+@pytest.mark.parametrize(
+    ("content", "pattern", "expected_lines"),
+    [
+        ("only\n", "(?m)^$", []),
+        ("only\r\n", r"\z", []),
+        ("only\n\n", "(?m)^$", [2]),
+        ("\n", "(?m)^$", [1]),
+        ("only", r"\z", [1]),
+        ("政策", r"\z", [1]),
+        ("only\n政策", r"\z", [2]),
+        ("only\n", r"only\n\z", [1]),
+    ],
+)
+async def test_grep_multiline_zero_width_matches_only_real_lines(
+    mode: str, content: str, pattern: str, expected_lines: list[int]
+) -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("a.txt", content)
+    result = await _execute(
+        grep,
+        _runtime(workspace),
+        pattern=pattern,
+        path="a.txt",
+        multiline=True,
+        output_mode=mode,
+    )
+    assert not result["_is_error"]
+    file_path = "/workspace/private/a.txt"
+    if mode == "files_with_matches":
+        assert result["filenames"] == ([file_path] if expected_lines else [])
+    elif mode == "count":
+        assert result["num_matches"] == len(expected_lines)
+        assert result["content"] == (
+            f"{file_path}: {len(expected_lines)}" if expected_lines else ""
+        )
+    else:
+        lines = content.splitlines()
+        assert result["num_lines"] == len(expected_lines)
+        assert result["content"] == "\n".join(
+            f"{file_path}:{number}: {lines[number - 1]}" for number in expected_lines
+        )
+
+
+@pytest.mark.parametrize("mode", ["files_with_matches", "count", "content"])
+async def test_grep_empty_files_have_no_matching_lines_in_multiline_mode(mode: str) -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("empty.txt", "")
+    result = await _execute(
+        grep,
+        _runtime(workspace),
+        pattern=".*",
+        path="empty.txt",
+        multiline=True,
+        output_mode=mode,
+    )
+    assert not result["_is_error"]
+    assert result["filenames"] == []
+    if mode == "count":
+        assert result["num_matches"] == 0
+    if mode != "files_with_matches":
+        assert result["content"] == ""
+
+
+@pytest.mark.parametrize("multiline", [False, True])
+@pytest.mark.parametrize("mode", ["files_with_matches", "count", "content"])
+async def test_grep_matches_full_long_lines_before_display_truncation(
+    multiline: bool,
+    mode: str,
+) -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("long.txt", "a" * 600 + "needle\n")
+    result = await _execute(
+        grep,
+        _runtime(workspace),
+        pattern="needle",
+        path="long.txt",
+        multiline=multiline,
+        output_mode=mode,
+    )
+    assert not result["_is_error"]
+    if mode == "files_with_matches":
+        assert result["filenames"] == ["/workspace/private/long.txt"]
+    elif mode == "count":
+        assert result["num_matches"] == 1
+    else:
+        assert result["num_lines"] == 1
+        assert result["content"].startswith("/workspace/private/long.txt:1: ")
+        assert result["content"].endswith("...")
+
+
+async def test_grep_json_type_filters_extensions_and_rejects_unknown_types() -> None:
+    workspace, _ = _workspace()
+    for name in ("a.json", "b.JSON", "c.txt"):
+        await workspace.write_text(name, "needle\n")
+    result = await _execute(grep, _runtime(workspace), pattern="needle", path=".", type="json")
+    assert result["filenames"] == ["/workspace/private/a.json", "/workspace/private/b.JSON"]
+    invalid = await _execute(grep, _runtime(workspace), pattern="needle", path=".", type="unknown")
+    assert invalid["_is_error"]
+    assert invalid["filenames"] == []
+    assert "Unsupported file type" in invalid["error"]
+
+
+@pytest.mark.parametrize(
+    "pattern,expected",
+    [
+        ("docs/*.txt", ["/workspace/private/docs/direct.txt"]),
+        (
+            "docs/**/*.txt",
+            ["/workspace/private/docs/direct.txt", "/workspace/private/docs/nested/deep.txt"],
+        ),
+        (
+            "*.txt",
+            ["/workspace/private/docs/direct.txt", "/workspace/private/docs/nested/deep.txt"],
+        ),
+    ],
+)
+async def test_grep_glob_filter_shares_directory_matching_semantics(
+    pattern: str,
+    expected: list[str],
+) -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("docs/direct.txt", "needle\n")
+    await workspace.write_text("docs/nested/deep.txt", "needle\n")
+    result = await _execute(grep, _runtime(workspace), pattern="needle", path=".", glob=pattern)
+    assert result["filenames"] == expected
+
+
+async def test_grep_invalid_glob_filter_returns_a_search_error() -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("a.txt", "needle\n")
+    result = await _execute(grep, _runtime(workspace), pattern="needle", path=".", glob="[z-a].txt")
+    assert result["_is_error"]
+    assert result["filenames"] == []
+    assert "Invalid glob pattern" in result["error"]
+
+
+@pytest.mark.parametrize("mode", ["files_with_matches", "count", "content"])
+@pytest.mark.parametrize("budget", ["rows", "bytes"])
+async def test_grep_all_modes_apply_server_result_budgets_after_offset(
+    mode: str,
+    budget: str,
+) -> None:
+    workspace, _ = _workspace()
+    for name in ("a.md", "b.md", "c.md"):
+        await workspace.write_text(name, "needle\n")
+    first = "/workspace/private/b.md"
+    if mode == "count":
+        first += ": 1"
+    elif mode == "content":
+        first += ":1: needle"
+    settings = (
+        {"grep_max_result_lines": 1}
+        if budget == "rows"
+        else {
+            "grep_max_result_bytes": len(first.encode("utf-8")),
+        }
+    )
+    result = await _execute(
+        grep,
+        _runtime(workspace, **settings),
+        pattern="needle",
+        path=".",
+        output_mode=mode,
+        head_limit=0,
+        offset=1,
+    )
+    assert not result["_is_error"]
+    assert result["applied_limit"] == 1
+    assert result["applied_offset"] == 1
+    if mode == "files_with_matches":
+        assert result["filenames"] == [first]
+    else:
+        assert result["content"] == first
+    if mode == "count":
+        assert result["num_matches"] == 3
+
+
+@pytest.mark.parametrize("mode", ["files_with_matches", "count", "content"])
+async def test_grep_oversized_first_result_is_not_reported_as_no_matches(mode: str) -> None:
+    workspace, _ = _workspace()
+    await workspace.write_text("a.md", "needle\n")
+    result = await _execute(
+        grep,
+        _runtime(workspace, grep_max_result_bytes=1),
+        pattern="needle",
+        path=".",
+        output_mode=mode,
+    )
+    assert result["_is_error"]
+    assert "result byte limit" in result["error"]
+
+
 async def test_grep_requires_path_supports_re2_context_and_case_insensitive() -> None:
     workspace, _ = _workspace()
     await workspace.write_text("docs/a.txt", "before\nERROR one\nafter\n")
@@ -575,7 +1061,8 @@ async def test_grep_requires_path_supports_re2_context_and_case_insensitive() ->
         ignore_case=True,
     )
 
-    assert missing["error"].startswith("grep requires a path")
+    assert missing["_is_error"] is True
+    assert "path" in missing["error"]
     assert invalid["error"].startswith("Invalid RE2 pattern")
     assert content["content"] == "\n".join(
         [

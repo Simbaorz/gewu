@@ -30,6 +30,86 @@ class RecordingAttachmentLoader:
         return self.data
 
 
+async def test_encoded_image_reservations_share_upload_budgets_and_release_in_phases() -> None:
+    manager = _manager(encoded_capacity_bytes=8)
+    reservation = await manager.reserve_encoded_image(
+        raw_bytes=3, encoded_bytes=4, provider_payload_bytes=4
+    )
+    assert manager.raw_bytes_used == 3
+    assert manager.encoded_bytes_used == 4
+    await reservation.release_raw()
+    assert manager.raw_bytes_used == 0
+    async with manager.prepare("inspect", (_attachment(),), RecordingAttachmentLoader(b"abc")):
+        assert manager.encoded_bytes_used == 8
+        with pytest.raises(ImageCapacityExceededError):
+            await manager.reserve_encoded_image(
+                raw_bytes=3, encoded_bytes=4, provider_payload_bytes=4
+            )
+    await reservation.aclose()
+    await reservation.aclose()
+    _assert_released(manager)
+
+
+async def test_cancelled_encoded_image_admission_releases_partial_reservations() -> None:
+    manager = _manager(provider_payload_capacity_bytes=4)
+    first = await manager.reserve_encoded_image(
+        raw_bytes=3, encoded_bytes=4, provider_payload_bytes=4
+    )
+    task = asyncio.create_task(
+        manager.reserve_encoded_image(raw_bytes=3, encoded_bytes=4, provider_payload_bytes=4)
+    )
+    for _ in range(20):
+        if manager.encoded_bytes_used == 8:
+            break
+        await asyncio.sleep(0)
+    assert manager.encoded_bytes_used == 8
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert manager.encoded_bytes_used == 4
+    await first.aclose()
+    _assert_released(manager)
+
+
+@pytest.mark.parametrize("phase", ["raw", "provider", "encoded"])
+async def test_cancellation_during_image_release_finishes_all_budgets(
+    phase: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = _manager()
+    reservation = await manager.reserve_encoded_image(
+        raw_bytes=3, encoded_bytes=4, provider_payload_bytes=4
+    )
+    selected = {
+        "raw": reservation._raw,
+        "provider": reservation._retained[1],
+        "encoded": reservation._retained[0],
+    }[phase]
+    original = selected.release
+    started, proceed = asyncio.Event(), asyncio.Event()
+
+    async def delayed_release() -> None:
+        started.set()
+        await proceed.wait()
+        await original()
+
+    monkeypatch.setattr(selected, "release", delayed_release)
+    task = asyncio.create_task(reservation.aclose())
+    try:
+        await asyncio.wait_for(started.wait(), 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    _assert_released(manager)
+    await reservation.aclose()
+    _assert_released(manager)
+
+
 def _attachment(*, size_bytes: int = 3) -> AttachmentRef:
     return AttachmentRef(
         attachment_id="image-1",

@@ -218,6 +218,89 @@ async def test_local_backend_rejects_traversal_and_symlink_escape(tmp_path: Path
     assert outside.read_text(encoding="utf-8") == "outside"
 
 
+@pytest.mark.parametrize("kind", ["file", "directory", "outside", "dangling", "root"])
+@pytest.mark.parametrize("recursive", [False, True])
+async def test_local_delete_unlinks_only_final_symlink(
+    tmp_path: Path,
+    kind: str,
+    recursive: bool,
+) -> None:
+    root = tmp_path / "physical"
+    backend = LocalWorkspaceBackend(root)
+    target = root / "target"
+    if kind == "root":
+        target = root
+    elif kind == "outside":
+        target = tmp_path / "outside.txt"
+    if kind in {"directory", "root"}:
+        target.mkdir(exist_ok=True)
+        (target / "keep.txt").write_text("keep")
+    elif kind != "dangling":
+        target.write_text("keep")
+    alias = root / "alias"
+    alias.symlink_to(target, target_is_directory=kind in {"directory", "root"})
+
+    await backend.delete("alias", recursive=recursive)
+
+    assert not alias.is_symlink()
+    assert not alias.exists()
+    if kind in {"directory", "root"}:
+        assert (target / "keep.txt").read_text() == "keep"
+    elif kind != "dangling":
+        assert target.read_text() == "keep"
+
+
+async def test_local_delete_rejects_parent_symlink_escape(tmp_path: Path) -> None:
+    root = tmp_path / "physical"
+    backend = LocalWorkspaceBackend(root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("keep")
+    (root / "alias").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(WorkspacePathError):
+        await backend.delete("alias/keep.txt")
+    assert (outside / "keep.txt").read_text() == "keep"
+
+
+async def test_local_delete_symlink_preserves_protected_directory_rules(tmp_path: Path) -> None:
+    root = tmp_path / "physical"
+    backend = LocalWorkspaceBackend(
+        root,
+        protected_directory_names={".assets"},
+        protected_path_error="Use asset API.",
+    )
+    protected = root / ".assets"
+    protected.mkdir()
+    (protected / "keep.txt").write_text("keep")
+    (root / "alias").symlink_to(protected, target_is_directory=True)
+    with pytest.raises(WorkspacePermissionError):
+        await backend.delete("alias/keep.txt")
+    await backend.delete("alias", recursive=True)
+    assert (protected / "keep.txt").read_text() == "keep"
+    protected.rename(root / "target")
+    protected.symlink_to(root / "target", target_is_directory=True)
+    with pytest.raises(WorkspacePermissionError):
+        await backend.delete(".assets", recursive=True)
+    assert protected.is_symlink()
+    assert (root / "target/keep.txt").read_text() == "keep"
+
+
+async def test_workspace_write_size_preflight_respects_mount_permissions() -> None:
+    workspace = WorkspaceSession(
+        [
+            WorkspaceMount(
+                mount_id="shared",
+                mount_path="/shared",
+                access_mode=AccessMode.READ_ONLY,
+                backend=InMemoryWorkspaceBackend(),
+            ),
+        ],
+        default_root="/shared",
+    )
+    with pytest.raises(WorkspacePermissionError):
+        await workspace.check_write_size("file.txt", 10)
+
+
 async def test_local_backend_uses_microsecond_versions_and_advances_same_content_write(
     tmp_path: Path,
 ) -> None:
@@ -448,6 +531,77 @@ async def test_move_applies_write_path_policy_to_source_and_destination() -> Non
         await session.move("/protected/source.txt", "/moved.txt")
 
     assert await session.read_text("/protected/source.txt") == "source"
+
+
+@pytest.mark.parametrize("target_kind", ["file", "directory", "dangling", "outside"])
+async def test_local_move_moves_a_symlink_without_mutating_its_target(
+    tmp_path: Path, target_kind: str
+) -> None:
+    root = tmp_path / "physical"
+    root.mkdir()
+    target = root / "target"
+    if target_kind == "file":
+        target.write_text("keep")
+    elif target_kind == "directory":
+        target.mkdir()
+        (target / "child").write_text("keep")
+    elif target_kind == "outside":
+        target = tmp_path / "external"
+        target.write_text("keep")
+    (root / "alias").symlink_to(target, target_is_directory=target_kind == "directory")
+    backend = LocalWorkspaceBackend(root)
+    entry = await backend.move("alias", "moved")
+    assert entry.path == "moved"
+    assert (root / "moved").is_symlink() and not (root / "alias").is_symlink()
+    assert (root / "moved").readlink() == target
+    if target_kind != "dangling":
+        assert target.exists()
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+@pytest.mark.parametrize("dangling", [False, True])
+async def test_local_move_treats_destination_symlink_as_an_existing_entry(
+    tmp_path: Path, overwrite: bool, dangling: bool
+) -> None:
+    root = tmp_path / "physical"
+    root.mkdir()
+    if not dangling:
+        (root / "target").write_text("keep")
+    (root / "destination").symlink_to("target")
+    backend = LocalWorkspaceBackend(root)
+    await backend.write_bytes("source", b"source")
+    if not overwrite:
+        with pytest.raises(FileExistsError):
+            await backend.move("source", "destination")
+        assert (root / "destination").is_symlink()
+    else:
+        await backend.move("source", "destination", overwrite=True)
+        assert not (root / "destination").is_symlink()
+        assert await backend.read_bytes("destination") == b"source"
+    if not dangling:
+        assert (root / "target").read_text() == "keep"
+    else:
+        assert not (root / "target").exists()
+
+
+async def test_local_move_rejects_root_protected_names_and_directory_overlap(
+    tmp_path: Path,
+) -> None:
+    backend = LocalWorkspaceBackend(tmp_path, protected_directory_names={".assets"})
+    await backend.write_bytes("tree/child", b"keep")
+    for source, destination in [
+        ("", "moved"),
+        ("tree", ""),
+        ("tree", "tree/sub"),
+        ("tree/child", "tree"),
+    ]:
+        with pytest.raises(WorkspacePathError):
+            await backend.move(source, destination, overwrite=True)
+    await backend.move("tree/child", "tree/child", overwrite=True)
+    assert await backend.read_bytes("tree/child") == b"keep"
+    (tmp_path / ".assets").symlink_to("tree", target_is_directory=True)
+    with pytest.raises(WorkspacePermissionError):
+        await backend.move(".assets", "moved")
 
 
 async def test_write_resolver_does_not_change_reads_and_applies_to_mutations() -> None:

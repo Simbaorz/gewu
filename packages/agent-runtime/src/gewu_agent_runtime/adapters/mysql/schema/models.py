@@ -30,13 +30,19 @@ LongText = Text().with_variant(LONGTEXT(), "mysql")
 class ConversationRow(AgentRuntimeBase):
     __tablename__ = "agent_conversation"
     __table_args__ = (
+        Index("idx_agent_conversation_parent", "parent_conversation_id"),
+        Index("idx_agent_conversation_outer", "outer_conversation_id"),
         Index(
             "idx_agent_conversation_owner",
-            "subscriber_id",
-            "owner_principal_type",
             "owner_principal_id",
-            "status",
+            "updated_at",
         ),
+        Index(
+            "idx_agent_conversation_org_level_2",
+            "org_level_2",
+            "updated_at",
+        ),
+        Index("idx_agent_conversation_updated", "updated_at"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
@@ -44,6 +50,12 @@ class ConversationRow(AgentRuntimeBase):
     owner_principal_id: Mapped[str] = mapped_column(String(128), nullable=False)
     owner_principal_type: Mapped[str] = mapped_column(String(16), nullable=False)
     title: Mapped[str] = mapped_column(String(256), nullable=False, default="")
+    conversation_type: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="main", server_default="main"
+    )
+    parent_conversation_id: Mapped[str | None] = mapped_column(
+        ForeignKey("agent_conversation.id", ondelete="CASCADE"), nullable=True
+    )
     status: Mapped[str] = mapped_column(String(16), nullable=False)
     extra: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False, default=dict)
     next_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
@@ -51,6 +63,27 @@ class ConversationRow(AgentRuntimeBase):
     active_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    outer_conversation_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="", server_default=""
+    )
+    owner_display_name: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="", server_default=""
+    )
+    actor_role: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="", server_default=""
+    )
+    agent_key: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
+    org_level_1: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
+    org_level_2: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
+    org_level_3: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="", server_default=""
+    )
 
 
 class ConversationMessageRow(AgentRuntimeBase):
@@ -168,9 +201,17 @@ class AgentRunRow(AgentRuntimeBase):
             name="uk_agent_run_idempotency",
         ),
         Index("idx_agent_run_conversation", "conversation_id", "created_at"),
+        Index("idx_agent_run_parent", "parent_run_id", "created_at"),
+        UniqueConstraint("parent_tool_message_id", name="uk_agent_run_parent_tool"),
     )
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    parent_run_id: Mapped[str | None] = mapped_column(
+        ForeignKey("agent_run.id", ondelete="CASCADE"), nullable=True
+    )
+    parent_tool_message_id: Mapped[str | None] = mapped_column(
+        ForeignKey("agent_conversation_message.id", ondelete="CASCADE"), nullable=True
+    )
     conversation_id: Mapped[str] = mapped_column(
         ForeignKey("agent_conversation.id", ondelete="CASCADE"),
         nullable=False,

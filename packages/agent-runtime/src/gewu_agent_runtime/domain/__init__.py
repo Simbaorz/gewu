@@ -16,6 +16,7 @@ from gewu_agent_runtime.domain.models import (
     NewConversationMessage,
     ProtectedMessageBody,
     StoredAttachment,
+    SubagentEvent,
 )
 
 __all__ = [
@@ -35,4 +36,5 @@ __all__ = [
     "NewConversationMessage",
     "ProtectedMessageBody",
     "StoredAttachment",
+    "SubagentEvent",
 ]

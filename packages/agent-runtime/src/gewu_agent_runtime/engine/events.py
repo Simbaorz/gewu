@@ -91,6 +91,17 @@ class ExecutionError(BaseModel):
     message_id: str = Field(default_factory=new_id)
 
 
+class FullCompactProgress(BaseModel):
+    """One live memory-compaction lifecycle update."""
+
+    model_config = ConfigDict(frozen=True)
+
+    phase: Literal["started", "completed", "cancelled"]
+    compaction_id: str
+    message_id: str
+    content: str = ""
+
+
 AgentEvent = Annotated[
     AssistantDelta
     | AssistantIntermediate

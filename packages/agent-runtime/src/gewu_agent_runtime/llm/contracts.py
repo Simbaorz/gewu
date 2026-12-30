@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
+from contextlib import AbstractAsyncContextManager
 from enum import StrEnum
 from typing import Any, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
 
 class MessageRole(StrEnum):
@@ -241,3 +242,22 @@ class ChatModelProvider(Protocol):
         tools: Sequence[ModelTool],
     ) -> ChatModel:
         """Return the subscriber-selected model for the current request."""
+
+
+class PreparedModelRequest(BaseModel):
+    """Temporary model messages and whether a complete decision was received."""
+
+    # Keep the caller-owned sequence by reference until request cleanup replaces it.
+    messages: SkipValidation[Sequence[Message]]
+    completed: bool = False
+
+
+class ModelRequestContext(Protocol):
+    """Host-owned transient content, prepared before all model request checks."""
+
+    def prepare(
+        self, messages: Sequence[Message], tools: Sequence[ModelTool]
+    ) -> AbstractAsyncContextManager[PreparedModelRequest]: ...
+
+    async def aclose(self) -> None:
+        """Release remaining content when execution ends or is suspended."""

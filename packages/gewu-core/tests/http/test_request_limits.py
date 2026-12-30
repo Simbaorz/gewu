@@ -14,6 +14,8 @@ import anyio
 import pytest
 from fastapi import HTTPException, Request, UploadFile
 
+from gewu_core.file_tasks import FileTaskCapacityExceededError
+from gewu_core.http import request_limits
 from gewu_core.http.request_limits import (
     read_limited_request_body,
     read_limited_upload_file,
@@ -103,6 +105,38 @@ async def test_package_body_streams_to_file_and_cleans_up() -> None:
         temporary_path = path
 
     assert not await anyio.Path(temporary_path).exists()
+
+
+async def test_rejected_package_write_still_closes_and_removes_upload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    request, _ = _request([{"type": "http.request", "body": b"body", "more_body": False}])
+    run_file_task = request_limits.run_file_task
+    opened = []
+    rejected = FileTaskCapacityExceededError("upload write rejected")
+
+    async def occupy_queue_after_open(operation, *args, **kwargs):
+        if opened:
+            if operation == opened[0][1].write:
+                raise rejected
+            raise FileTaskCapacityExceededError("cleanup rejected")
+        result = await run_file_task(operation, *args, **kwargs)
+        opened.append(result)
+        return result
+
+    monkeypatch.setattr(request_limits, "run_file_task", occupy_queue_after_open)
+    with pytest.raises(FileTaskCapacityExceededError) as error:
+        async with stream_limited_request_file(request, 4, prefix="subscriber-test-upload-"):
+            raise AssertionError("Rejected upload was made available to the caller")
+
+    path, file = opened[0]
+    try:
+        assert error.value is rejected
+        assert file.closed
+        assert not path.exists()
+    finally:
+        file.close()
+        path.unlink(missing_ok=True)
 
 
 async def test_package_temp_file_creation_does_not_block_event_loop(

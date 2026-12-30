@@ -80,6 +80,10 @@ class RedisRunLease:
         self._renewal_interval_seconds = resolved_renewal_interval
 
     @property
+    def ttl_seconds(self) -> float:
+        return self._ttl_ms / 1_000
+
+    @property
     def monitor_interval_seconds(self) -> float:
         return DEFAULT_MONITOR_INTERVAL_SECONDS
 

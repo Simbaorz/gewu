@@ -18,6 +18,7 @@ async def test_redis_run_lease_ownership_and_cancel() -> None:
     lease = RedisRunLease(client, ttl_seconds=30)
 
     assert lease.monitor_interval_seconds == 1.0
+    assert lease.ttl_seconds == 30
     assert await lease.acquire("conversation", "run-1") is True
     assert await lease.acquire("conversation", "run-2") is False
     assert await lease.renew("conversation", "run-1") is True

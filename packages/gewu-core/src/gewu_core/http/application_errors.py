@@ -10,6 +10,7 @@ _HTTP_STATUS_BY_KIND: dict[ApplicationErrorKind, int] = {
     ApplicationErrorKind.FORBIDDEN: 403,
     ApplicationErrorKind.NOT_FOUND: 404,
     ApplicationErrorKind.CONFLICT: 409,
+    ApplicationErrorKind.RATE_LIMITED: 429,
     ApplicationErrorKind.PAYLOAD_TOO_LARGE: 413,
     ApplicationErrorKind.INVALID_INPUT: 422,
     ApplicationErrorKind.INTERNAL: 500,

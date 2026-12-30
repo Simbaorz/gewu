@@ -1,5 +1,19 @@
 """High-level persistent Agent Runtime API."""
 
+from gewu_agent_runtime.runtime.contracts import (
+    AskAnswer,
+    ImageAnalysisProgress,
+    ImageAnalyzer,
+    PreparedAgentTurn,
+    PreparedImageAnalysis,
+    RuntimeCompactionBoundary,
+    RuntimeConversationSnapshot,
+    RuntimeEvent,
+    TurnBindings,
+    TurnBindingsFactory,
+    TurnRequest,
+    TurnSession,
+)
 from gewu_agent_runtime.runtime.errors import (
     AskExpiredError,
     AskNotPendingError,
@@ -9,18 +23,7 @@ from gewu_agent_runtime.runtime.errors import (
     SafeExecutionError,
     SubscriberMismatchError,
 )
-from gewu_agent_runtime.runtime.runtime import (
-    AgentRuntime,
-    AskAnswer,
-    PreparedAgentTurn,
-    RuntimeCompactionBoundary,
-    RuntimeConversationSnapshot,
-    RuntimeEvent,
-    TurnBindings,
-    TurnBindingsFactory,
-    TurnRequest,
-    TurnSession,
-)
+from gewu_agent_runtime.runtime.runtime import AgentRuntime
 
 __all__ = [
     "AgentRuntime",
@@ -28,12 +31,15 @@ __all__ = [
     "AskExpiredError",
     "AskNotPendingError",
     "ConcurrentRunError",
-    "PrincipalMismatchError",
+    "ImageAnalysisProgress",
+    "ImageAnalyzer",
     "PreparedAgentTurn",
+    "PreparedImageAnalysis",
+    "PrincipalMismatchError",
     "RuntimeCompactionBoundary",
-    "RuntimeEvent",
     "RuntimeConversationSnapshot",
     "RuntimeErrorBase",
+    "RuntimeEvent",
     "SafeExecutionError",
     "SubscriberMismatchError",
     "TurnBindings",

@@ -47,9 +47,6 @@ def tool(
     description: str | None = None,
     category: str = "general",
     writes_workspace: bool = False,
-    allow_parallel: bool = False,
-    retry_on_failure: bool = True,
-    max_retries: int = 2,
     persistence_policy: PersistencePolicy = PersistencePolicy.FULL,
     trace_result: bool = True,
 ) -> Callable[[Callable[..., ToolResult | Awaitable[ToolResult]]], Tool]:
@@ -104,9 +101,6 @@ def tool(
             function=invoke,
             category=category,
             writes_workspace=writes_workspace,
-            allow_parallel=allow_parallel,
-            retry_on_failure=retry_on_failure,
-            max_retries=max_retries,
             persistence_policy=persistence_policy,
             trace_result=trace_result,
         )

@@ -11,7 +11,44 @@ from gewu_core.concurrency import (
     FairAsyncCapacityLimiter,
     WeightedCapacityExceededError,
     WeightedCapacityLimiter,
+    finish_before_cancelling,
 )
+
+
+async def test_critical_operation_finishes_before_repeated_cancellation_is_propagated() -> None:
+    started, proceed = asyncio.Event(), asyncio.Event()
+    completed = False
+
+    async def operation() -> str:
+        nonlocal completed
+        started.set()
+        await proceed.wait()
+        completed = True
+        return "done"
+
+    task = asyncio.create_task(finish_before_cancelling(operation()))
+    await started.wait()
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done() and not completed
+    proceed.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert completed
+
+
+async def test_critical_operation_preserves_results_and_exceptions() -> None:
+    async def success() -> int:
+        return 42
+
+    async def failure() -> None:
+        raise ValueError("failed cleanup")
+
+    assert await finish_before_cancelling(success()) == 42
+    with pytest.raises(ValueError, match="failed cleanup"):
+        await finish_before_cancelling(failure())
 
 
 def fair_limiter(

@@ -494,10 +494,16 @@ def configure_blocking_task_runners(conf: BlockingInfrastructureConf) -> None:
         _RUNNER_CONFIG = config
 
 
-async def run_cpu_task[T](operation: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
+async def run_cpu_task[T](
+    operation: Callable[..., T],
+    /,
+    *args: Any,
+    wait_on_cancel: bool = False,
+    **kwargs: Any,
+) -> T:
     """Run predictable CPU work outside the event-loop thread."""
 
-    return await _CPU_TASK_RUNNER.run(operation, *args, **kwargs)
+    return await _CPU_TASK_RUNNER.run(operation, *args, wait_on_cancel=wait_on_cancel, **kwargs)
 
 
 async def run_external_task[T](

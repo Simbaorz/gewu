@@ -53,9 +53,11 @@ def load_yaml_mapping_entries(content: str) -> list[tuple[str, Any]]:
 def dump_yaml_mapping(value: dict[str, Any]) -> str:
     """Serialize a mapping using stable, human-readable source order."""
 
-    return yaml.safe_dump(
-        value,
-        allow_unicode=True,
-        sort_keys=False,
-        default_flow_style=False,
+    return str(
+        yaml.safe_dump(
+            value,
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+        )
     ).strip()

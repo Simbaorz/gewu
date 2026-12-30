@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from enum import StrEnum
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation, field_validator
 
@@ -49,6 +49,14 @@ class WorkspaceTextRange(BaseModel):
 
 
 WorkspaceLineVisitor = Callable[[WorkspaceEntry, int, str], bool]
+
+
+@runtime_checkable
+class WorkspaceWritePreflight(Protocol):
+    """Optional backend capacity check before allocating a complete write payload."""
+
+    async def check_write_size(self, path: str, size: int) -> None:
+        """Reject a projected write exceeding capacity; writes must still recheck."""
 
 
 class WorkspaceBackend(Protocol):
@@ -122,7 +130,7 @@ class WorkspaceMount(BaseModel):
     backend: SkipValidation[WorkspaceBackend]
     priority: int = 0
 
-    @field_validator("mount_path")
+    @field_validator("mount_path")  # noqa
     @classmethod
     def normalize_mount_path(cls, value: str) -> str:
         """Store a canonical logical mount path."""

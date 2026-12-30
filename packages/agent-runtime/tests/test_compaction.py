@@ -1373,3 +1373,77 @@ async def test_context_micro_compact_removes_stale_file_read_evidence(
     )
 
     assert cache.get("/workspace/private/docs/a.md") is None
+
+
+def test_parse_summary_extracts_summary_block_without_requiring_analysis() -> None:
+    from gewu_agent_runtime.compaction.contracts import SUMMARY_STRUCTURE, SUMMARY_SYSTEM_PROMPT
+    from gewu_agent_runtime.compaction.summarizer import parse_summary
+
+    assert "<Analysis>" not in SUMMARY_SYSTEM_PROMPT
+    assert "<Analysis>" not in SUMMARY_STRUCTURE
+    assert CompactionPolicy().wall_time_seconds == 180.0
+
+    assert parse_summary("<Summary>\n核心事实：已完成排查\n</Summary>") == "核心事实：已完成排查"
+    assert (
+        parse_summary("好的，以下是摘要：\n```xml\n<Summary>核心结论</Summary>\n```\n以上。")
+        == "核心结论"
+    )
+    assert parse_summary("<Analysis>draft</Analysis>\n<Summary>保留摘要</Summary>") == "保留摘要"
+    assert (
+        parse_summary("<Summary>   </Summary>\n<Summary>最终非空摘要</Summary>") == "最终非空摘要"
+    )
+    assert (
+        parse_summary(
+            "<Summary>\n## 已完成\n使用 <details><summary>展开</summary></details> 与 <summary/>\n"
+            "## 下一步\n继续验证\n</Summary>"
+        )
+        == "## 已完成\n使用 <details><summary>展开</summary></details> 与 <summary/>\n## 下一步\n继续验证"
+    )
+    assert parse_summary("</summary>\n<Summary>容忍孤立闭合标签</Summary>") == "容忍孤立闭合标签"
+    assert parse_summary("plain text without tags") is None
+    assert parse_summary("<Summary>unclosed") is None
+    assert parse_summary("<Summary>   </Summary>") is None
+
+
+async def test_compaction_extracts_fenced_summary_in_single_model_call(
+    principal: PrincipalRef,
+) -> None:
+    store = _TrackingRuntimeStore()
+    conversation, run = await _running_conversation(
+        store,
+        principal,
+        tuple(
+            NewConversationMessage(
+                role=MessageRole.USER,
+                kind=MessageKind.INPUT,
+                content="very long context " * 500,
+            )
+            for _ in range(4)
+        ),
+    )
+    model = _RawCompactionModel(
+        (
+            "好的，整理结果如下：\n```xml\n<Summary>\n## 当前目标\n"
+            "排查一号多终端开户异常\n</Summary>\n```",
+        )
+    )
+
+    result: FullCompactResult | None = None
+    async for event in CompactionService(store).prepare_events(
+        conversation.conversation_id,
+        run_id=run.run_id,
+        request_id=run.request_id,
+        system_prompt="system",
+        current_input_message=None,
+        tools=(),
+        policy=CompactionPolicy(),
+        model=model,
+        file_state_cache=FileStateCache(),
+        skill_state={},
+    ):
+        if isinstance(event, FullCompactResult):
+            result = event
+
+    assert len(model.requests) == 1
+    assert result is not None
+    assert result.summary == "## 当前目标\n排查一号多终端开户异常"

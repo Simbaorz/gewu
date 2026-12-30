@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from gewu_agent_runtime.identity import PrincipalRef
 from gewu_agent_runtime.llm import MessageRole
@@ -33,6 +33,7 @@ class MessageKind(StrEnum):
     ASK = "ask"
     ERROR = "error"
     MEMORY_COMPACTION = "memory_compaction"
+    IMAGE_ANALYSIS = "image_analysis"
 
 
 class AgentRunStatus(StrEnum):
@@ -78,7 +79,16 @@ class Conversation(BaseModel):
 
     conversation_id: str = Field(default_factory=new_id, min_length=1, max_length=64)
     owner: PrincipalRef
+    outer_conversation_id: str = Field(default="", max_length=255)
+    owner_display_name: str = Field(default="", max_length=128)
+    actor_role: str = Field(default="", max_length=32)
+    agent_key: str = Field(default="", max_length=64)
+    org_level_1: str = Field(default="", max_length=64)
+    org_level_2: str = Field(default="", max_length=64)
+    org_level_3: str = Field(default="", max_length=64)
     title: str = Field(default="", max_length=256)
+    conversation_type: Literal["main", "subagent"] = "main"
+    parent_conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
     status: ConversationStatus = ConversationStatus.ACTIVE
     metadata: dict[str, Any] = Field(default_factory=dict)
     next_sequence: int = Field(default=1, ge=1)
@@ -86,6 +96,12 @@ class Conversation(BaseModel):
     active_run_id: str | None = Field(default=None, min_length=1, max_length=64)
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_parent(self) -> Self:
+        if (self.conversation_type == "subagent") != (self.parent_conversation_id is not None):
+            raise ValueError("Only subagent conversations must have a parent.")
+        return self
 
 
 class ConversationPage(BaseModel):
@@ -147,6 +163,27 @@ class ConversationState(BaseModel):
     updated_at: datetime = Field(default_factory=utc_now)
 
 
+class SubagentEvent(BaseModel):
+    """Live child history, routed separately from the parent's model context."""
+
+    model_config = ConfigDict(frozen=True)
+
+    type: Literal["subagent_event"] = "subagent_event"
+    phase: Literal["started", "message", "finished"]
+    parent_run_id: str
+    parent_tool_message_id: str
+    child_conversation_id: str
+    child_run_id: str
+    agent_key: str
+    agent_name: str
+    task: str = ""
+    status: AgentRunStatus
+    error_code: str = ""
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    message: ConversationMessage | None = None
+
+
 class ConversationCompaction(BaseModel):
     """Immutable cumulative summary of one conversation prefix."""
 
@@ -188,6 +225,8 @@ class AgentRun(BaseModel):
     run_id: str = Field(default_factory=new_id, min_length=1, max_length=64)
     conversation_id: str = Field(min_length=1, max_length=64)
     invoker: PrincipalRef
+    parent_run_id: str | None = Field(default=None, min_length=1, max_length=64)
+    parent_tool_message_id: str | None = Field(default=None, min_length=1, max_length=64)
     status: AgentRunStatus = AgentRunStatus.PENDING
     request_id: str = Field(default_factory=new_id, min_length=1, max_length=128)
     idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
@@ -199,3 +238,9 @@ class AgentRun(BaseModel):
     finished_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
+
+    @model_validator(mode="after")
+    def validate_parent(self) -> Self:
+        if (self.parent_run_id is None) != (self.parent_tool_message_id is None):
+            raise ValueError("Child runs require both parent run and tool message IDs.")
+        return self

@@ -9,6 +9,7 @@ from gewu_agent_runtime.engine.events import (
     AssistantIntermediate,
     ExecutionError,
     ExecutionRequest,
+    FullCompactProgress,
     ToolResultEvent,
     ToolUse,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "AssistantIntermediate",
     "ExecutionError",
     "ExecutionRequest",
+    "FullCompactProgress",
     "ToolResultEvent",
     "ToolUse",
 ]

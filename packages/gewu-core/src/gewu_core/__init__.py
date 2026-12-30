@@ -50,7 +50,6 @@ from gewu_core.secrets import (
 )
 from gewu_core.size import parse_size_bytes
 from gewu_core.time import utc_now
-from gewu_core.worker_loop import WorkerAsyncLoop
 
 __all__ = [
     "AsyncAdmissionCapacityExceededError",
@@ -91,5 +90,4 @@ __all__ = [
     "shutdown_logging",
     "utc_now",
     "validate_storage_encryption_configuration",
-    "WorkerAsyncLoop",
 ]

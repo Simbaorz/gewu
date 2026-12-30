@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Sequence
+from unittest.mock import AsyncMock
 
 import pytest
 
+from gewu_agent_runtime.context_tokens import ContextTokenEstimator
 from gewu_agent_runtime.engine import (
     AgentEngine,
     AskRequested,
+    AssistantDelta,
     AssistantFinal,
     ExecutionError,
     ExecutionRequest,
     ToolResultEvent,
+    ToolUse,
 )
 from gewu_agent_runtime.llm import (
     Message,
@@ -176,7 +181,10 @@ async def test_engine_executes_tool_calls_in_order_and_projects_exact_errors(
 
     @tool(description="Record one value.")
     async def record(value: str) -> ToolResult:
-        observed.append(value)
+        assert len(model.requests) == 1
+        observed.append(f"start:{value}")
+        await asyncio.sleep(0)
+        observed.append(f"end:{value}")
         return ToolResult(output={"value": value})
 
     model = ScriptedChatModel(
@@ -221,7 +229,20 @@ async def test_engine_executes_tool_calls_in_order_and_projects_exact_errors(
         )
     ]
 
-    assert observed == ["first", "last"]
+    assert observed == ["start:first", "end:first", "start:last", "end:last"]
+    assert len(model.requests) == 2
+    assert [
+        (type(event), event.call.tool_call_id)
+        for event in events
+        if isinstance(event, (ToolUse, ToolResultEvent))
+    ] == [
+        (ToolUse, "record-1"),
+        (ToolResultEvent, "record-1"),
+        (ToolUse, "missing-1"),
+        (ToolResultEvent, "missing-1"),
+        (ToolUse, "record-2"),
+        (ToolResultEvent, "record-2"),
+    ]
     results = [event for event in events if isinstance(event, ToolResultEvent)]
     assert [event.call.tool_call_id for event in results] == [
         "record-1",
@@ -234,6 +255,49 @@ async def test_engine_executes_tool_calls_in_order_and_projects_exact_errors(
         '{"error": "Unknown tool \'missing\'"}',
         '{"value": "last"}',
     ]
+
+
+@pytest.mark.parametrize("raise_error", [False, True])
+async def test_engine_executes_failed_calls_once_and_allows_model_requested_retry(
+    raise_error: bool,
+) -> None:
+    calls: list[int] = []
+
+    @tool(description="Perform one operation.")
+    async def perform() -> ToolResult:
+        calls.append(len(model.requests))
+        if len(calls) == 1:
+            if raise_error:
+                raise RuntimeError("operation failed")
+            return ToolResult(output={"error": "operation failed"}, is_error=True)
+        return ToolResult(output={"success": True})
+
+    model = ScriptedChatModel(
+        [
+            [ModelStreamChunk(tool_calls=(ToolCall(tool_call_id="first", name="perform"),))],
+            [ModelStreamChunk(tool_calls=(ToolCall(tool_call_id="retry", name="perform"),))],
+            [ModelStreamChunk(content_delta="done")],
+        ]
+    )
+    registry = ToolRegistry((perform,))
+    engine = AgentEngine(
+        model=model,
+        tool_executor=ToolExecutor(registry, ToolContext(conversation_id="c", run_id="r")),
+    )
+    events = [
+        event
+        async for event in engine.execute(
+            ExecutionRequest(messages=(Message.user("run"),), tools=registry.all())
+        )
+    ]
+
+    assert calls == [1, 2]
+    results = [event for event in events if isinstance(event, ToolResultEvent)]
+    assert [event.call.tool_call_id for event in results] == ["first", "retry"]
+    assert [event.result.is_error for event in results] == [True, False]
+    assert json.loads(model.requests[1][0][-1].content)["error"]
+    assert json.loads(model.requests[2][0][-1].content) == {"success": True}
+    assert isinstance(events[-1], AssistantFinal)
 
 
 async def test_engine_traces_every_provider_request_without_owning_trace_policy(
@@ -368,7 +432,7 @@ async def test_engine_preserves_historical_sensitive_trace_policy_after_tool_rev
             (
                 ToolCall(
                     tool_call_id="sensitive-1",
-                    name="revoked_sensitive_lookup",
+                    name="revoked_business_data",
                     arguments={},
                 ),
             ),
@@ -420,12 +484,24 @@ async def test_engine_trace_failure_is_best_effort(
 async def test_engine_stops_on_ask_suspension(workspace: WorkspaceSession) -> None:
     from gewu_agent_runtime.builtins import ask_user_tool
 
+    observed: list[str] = []
+
+    @tool(description="Record one operation.")
+    def record(value: str) -> ToolResult:
+        observed.append(value)
+        return ToolResult(output={"value": value})
+
     ask = ask_user_tool()
     model = ScriptedChatModel(
         [
             [
                 ModelStreamChunk(
                     tool_calls=(
+                        ToolCall(
+                            tool_call_id="before-ask",
+                            name="record",
+                            arguments={"value": "before"},
+                        ),
                         ToolCall(
                             tool_call_id="ask-call",
                             name="ask_user",
@@ -439,12 +515,17 @@ async def test_engine_stops_on_ask_suspension(workspace: WorkspaceSession) -> No
                                 ]
                             },
                         ),
+                        ToolCall(
+                            tool_call_id="after-ask",
+                            name="record",
+                            arguments={"value": "after"},
+                        ),
                     )
                 )
             ]
         ]
     )
-    registry = ToolRegistry([ask])
+    registry = ToolRegistry([record, ask])
     engine = AgentEngine(
         model=model,
         tool_executor=ToolExecutor(
@@ -462,6 +543,15 @@ async def test_engine_stops_on_ask_suspension(workspace: WorkspaceSession) -> No
 
     assert isinstance(events[-1], AskRequested)
     assert events[-1].questions[0]["question"] == "Continue?"
+    assert observed == ["before"]
+    assert len(model.requests) == 1
+    assert [event.call.tool_call_id for event in events if isinstance(event, ToolUse)] == [
+        "before-ask",
+        "ask-call",
+    ]
+    assert [event.call.tool_call_id for event in events if isinstance(event, ToolResultEvent)] == [
+        "before-ask"
+    ]
 
 
 async def test_engine_rejects_invalid_suspended_tool_output(
@@ -587,11 +677,82 @@ async def test_engine_stops_before_provider_at_safe_context_limit(
     assert len(events) == 1
     assert isinstance(events[0], ExecutionError)
     assert events[0].code == "context_limit_exceeded"
-    assert events[0].message == (
-        "Conversation context reached the safe model limit. "
-        "Start a new Chat turn so the history can be compacted."
-    )
+    assert events[0].message == "Conversation context cannot fit within the safe model limit."
     assert model.requests == []
+
+
+@pytest.mark.parametrize(
+    "percent,tokens,allowed",
+    [
+        (80, 7999, True),
+        (80, 8000, False),
+        (80, 8500, False),
+        (95, 9200, True),
+        (95, 9499, True),
+        (95, 9500, False),
+    ],
+)
+async def test_engine_honors_configured_context_limit(
+    percent: int, tokens: int, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ContextTokenEstimator, "estimate_async", AsyncMock(return_value=tokens))
+    model = ScriptedChatModel([[ModelStreamChunk(content_delta="done")]])
+    model.context_window = 10_000
+    engine = AgentEngine(
+        model=model,
+        tool_executor=ToolExecutor(ToolRegistry(), ToolContext(conversation_id="c", run_id="r")),
+        context_hard_limit_percent=percent,
+    )
+    events = [
+        event async for event in engine.execute(ExecutionRequest(messages=(Message.user("work"),)))
+    ]
+    assert bool(model.requests) is allowed
+    assert isinstance(events[-1], AssistantFinal if allowed else ExecutionError)
+    if not allowed:
+        assert events[-1].code == "context_limit_exceeded"
+
+
+@pytest.mark.parametrize("percent,after,allowed", [(95, 9400, True), (80, 8100, False)])
+async def test_engine_checks_configured_limit_after_context_maintenance(
+    percent: int, after: int, allowed: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from gewu_agent_runtime.compaction import FullCompactProgress
+
+    estimator = AsyncMock(side_effect=[9900, after])
+    monkeypatch.setattr(ContextTokenEstimator, "estimate_async", estimator)
+
+    async def maintain(messages, prepared, model, estimated_tokens):
+        assert estimated_tokens == 9900
+        prepared.messages = (Message.user("maintained"),)
+        yield FullCompactProgress(phase="completed", compaction_id="compact", message_id="progress")
+
+    model = ScriptedChatModel([[ModelStreamChunk(content_delta="done")]])
+    model.context_window = 10_000
+    engine = AgentEngine(
+        model=model,
+        tool_executor=ToolExecutor(ToolRegistry(), ToolContext(conversation_id="c", run_id="r")),
+        context_maintenance=maintain,
+        context_hard_limit_percent=percent,
+    )
+    events = [
+        event async for event in engine.execute(ExecutionRequest(messages=(Message.user("work"),)))
+    ]
+    assert estimator.await_count == 2
+    assert events[0].phase == "completed"
+    assert bool(model.requests) is allowed
+    assert isinstance(events[-1], AssistantFinal if allowed else ExecutionError)
+
+
+@pytest.mark.parametrize("percent", [0, 101])
+def test_engine_rejects_invalid_context_limit(percent: int) -> None:
+    with pytest.raises(ValueError, match="context_hard_limit_percent"):
+        AgentEngine(
+            model=ScriptedChatModel(()),
+            tool_executor=ToolExecutor(
+                ToolRegistry(), ToolContext(conversation_id="c", run_id="r")
+            ),
+            context_hard_limit_percent=percent,
+        )
 
 
 async def test_engine_logs_estimate_against_provider_input_usage(
@@ -670,3 +831,34 @@ async def test_engine_uses_exact_subscriber_terminal_errors(workspace: Workspace
     assert empty_events[-1].message_id
     assert isinstance(limited_events[-1], ExecutionError)
     assert limited_events[-1].message == "Agent loop reached max LLM iterations."
+
+
+async def test_engine_skips_leading_whitespace_deltas_and_streams_visible_chunks(
+    workspace: WorkspaceSession,
+) -> None:
+    registry = ToolRegistry()
+    context = ToolContext(conversation_id="conversation", run_id="run", workspace=workspace)
+    engine = AgentEngine(
+        model=ScriptedChatModel(
+            [
+                [
+                    ModelStreamChunk(content_delta="   "),
+                    ModelStreamChunk(content_delta="\n"),
+                    ModelStreamChunk(content_delta="hello"),
+                    ModelStreamChunk(content_delta=" "),
+                    ModelStreamChunk(content_delta="world"),
+                    ModelStreamChunk(content_delta="  "),
+                ]
+            ]
+        ),
+        tool_executor=ToolExecutor(registry, context),
+    )
+
+    events = [
+        event async for event in engine.execute(ExecutionRequest(messages=(Message.user("hi"),)))
+    ]
+
+    deltas = [event.content for event in events if isinstance(event, AssistantDelta)]
+    assert deltas == ["hello", " ", "world", "  "]
+    assert isinstance(events[-1], AssistantFinal)
+    assert events[-1].content == "   \nhello world  "

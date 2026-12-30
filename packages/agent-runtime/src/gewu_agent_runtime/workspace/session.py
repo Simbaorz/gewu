@@ -11,6 +11,7 @@ from gewu_agent_runtime.workspace.contracts import (
     WorkspaceLineVisitor,
     WorkspaceMount,
     WorkspaceTextRange,
+    WorkspaceWritePreflight,
 )
 from gewu_agent_runtime.workspace.errors import (
     WorkspaceCapacityError,
@@ -241,6 +242,16 @@ class WorkspaceSession:
                 expected_version=expected_version,
             ),
         )
+
+    async def check_write_size(self, path: str, size: int) -> None:
+        """Check write permission and optional backend capacity before payload allocation."""
+
+        if size < 0:
+            raise ValueError("Projected write size must be non-negative.")
+        mount, relative = self._resolve(self.resolve_write_path(path))
+        self._require_write(mount)
+        if isinstance(mount.backend, WorkspaceWritePreflight):
+            await mount.backend.check_write_size(relative, size)
 
     async def write_text(
         self,

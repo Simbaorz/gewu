@@ -3,39 +3,23 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import AsyncExitStack, suppress
-from copy import deepcopy
-from datetime import timedelta
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import AsyncExitStack, aclosing, suppress
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, SkipValidation, model_validator
-from pydantic_core import to_jsonable_python
-
 from gewu_agent_runtime.builtins.skills import (
-    RuntimeVariableProvider,
-    SceneCatalog,
+    SceneUnavailableError,
     SkillCapacityExceededError,
-    SkillCatalog,
-    SkillRegistry,
-    bind_skill_tool,
-    prepare_skill_turn,
-    record_skill_invocation,
+    SkillUnavailableError,
 )
 from gewu_agent_runtime.compaction import (
-    CompactionModel,
-    CompactionModelProvider,
-    CompactionPolicy,
     CompactionService,
     ContextCompactionFailedError,
     ContextLimitExceededError,
-    FullCompactProgress,
-    FullCompactResult,
 )
 from gewu_agent_runtime.context import ConversationContextBuilder
+from gewu_agent_runtime.context_tokens import DEFAULT_CONTEXT_HARD_LIMIT_PERCENT
 from gewu_agent_runtime.coordination import InMemoryRunLease, RunLease, RunLeaseStatus
 from gewu_agent_runtime.domain import (
     AgentRun,
@@ -43,10 +27,8 @@ from gewu_agent_runtime.domain import (
     Conversation,
     ConversationState,
     ConversationStatus,
-    FileStateCache,
     MessageKind,
-    NewConversationMessage,
-    ProtectedMessageBody,
+    SubagentEvent,
 )
 from gewu_agent_runtime.engine import (
     AgentEngine,
@@ -54,35 +36,24 @@ from gewu_agent_runtime.engine import (
     AskRequested,
     AssistantDelta,
     AssistantFinal,
-    AssistantIntermediate,
     ExecutionError,
     ExecutionRequest,
+    FullCompactProgress,
     ToolResultEvent,
     ToolUse,
 )
 from gewu_agent_runtime.identity import PrincipalRef
-from gewu_agent_runtime.invocation import InvocationTarget, InvocationTargetKind
 from gewu_agent_runtime.llm import (
-    ChatModel,
-    ChatModelProvider,
-    Message,
-    MessageRole,
     ModelAuthenticationError,
     ModelInvocationError,
     ModelPermissionDeniedError,
     ModelRateLimitError,
     ModelRequestRejectedError,
     ModelTimeoutError,
-    ModelTraceSink,
     ModelUnavailableError,
     ToolCall,
 )
-from gewu_agent_runtime.media import (
-    AttachmentLoader,
-    AttachmentRef,
-    ImageCapacityExceededError,
-    ImagePayloadManager,
-)
+from gewu_agent_runtime.media import AttachmentRef, ImageCapacityExceededError, ImagePayloadManager
 from gewu_agent_runtime.persistence import (
     ConcurrentWriteError,
     EntityNotFoundError,
@@ -90,7 +61,27 @@ from gewu_agent_runtime.persistence import (
     RuntimeStore,
     StateCache,
 )
-from gewu_agent_runtime.prompts import SystemPrompt, build_system_prompt
+from gewu_agent_runtime.runtime.contracts import (
+    AskAnswer,
+    PreparedAgentTurn,
+    RuntimeCompactionBoundary,
+    RuntimeConversationSnapshot,
+    RuntimeEvent,
+    TurnBindings,
+    TurnBindingsFactory,
+    TurnRequest,
+    TurnSession,
+)
+from gewu_agent_runtime.runtime.diagnostics import (
+    INTERNAL_AGENT_ERROR_CODE,
+    INTERNAL_AGENT_ERROR_MESSAGE,
+    internal_error,
+    known_execution_error,
+    model_failure_http_status,
+    model_snapshot,
+    safe_exception_chain,
+    stop_background_task,
+)
 from gewu_agent_runtime.runtime.errors import (
     AskExpiredError,
     AskNotPendingError,
@@ -99,181 +90,39 @@ from gewu_agent_runtime.runtime.errors import (
     SafeExecutionError,
     SubscriberMismatchError,
 )
-from gewu_agent_runtime.tools import (
-    PersistencePolicy,
-    ToolExecutor,
-    ToolResult,
-    ToolRuntimeBindings,
-    ToolSet,
+from gewu_agent_runtime.runtime.event_writer import (
+    PENDING_ASK_STATE,
+    RuntimeEventWriter,
+    _dict,
 )
-from gewu_agent_runtime.workspace import WorkspaceSession
+from gewu_agent_runtime.runtime.leases import (
+    release_run_lease,
+    start_lease_monitor,
+    start_renewal,
+    waiting_run_is_unowned,
+)
+from gewu_agent_runtime.runtime.pending_ask import (
+    PENDING_ASK_CLEANUP_BATCH_SIZE,
+    apply_ask_answer,
+    cleanup_expired_pending_asks,
+    resolve_pending_ask,
+    resolve_pending_ask_before_new_input,
+    valid_pending_ask_state,
+    validate_ask_answer,
+)
+from gewu_agent_runtime.runtime.subagent_events import SubagentEventChannel
+from gewu_agent_runtime.runtime.turn_context import TurnContext
+from gewu_agent_runtime.tools import ToolExecutor, ToolSet
 from gewu_core.concurrency import (
     AsyncAdmissionCapacityExceededError,
     AsyncAdmissionStats,
     FairAsyncCapacityLimiter,
+    finish_before_cancelling,
 )
-from gewu_core.ids import new_id, new_uuid4_id
+from gewu_core.ids import new_id
 from gewu_core.time import utc_now
 
-PENDING_ASK_STATE = "pending_ask"
-FILE_STATE = "file"
-SKILL_STATE = "skill"
-SELECTED_SCENE_TOKEN_RESERVE = 512
-INTERNAL_AGENT_ERROR_CODE = "agent_internal_error"
-INTERNAL_AGENT_ERROR_MESSAGE = "Agent execution failed. Please try again later."
-PENDING_ASK_CLEANUP_BATCH_SIZE = 100
-
 logger = logging.getLogger(__name__)
-
-RuntimeEvent = AgentEvent | FullCompactProgress
-
-
-class TurnRequest(BaseModel):
-    """Caller input for a new runtime turn."""
-
-    model_config = ConfigDict(frozen=True)
-
-    run_id: str | None = Field(default=None, min_length=1, max_length=64)
-    invoker: PrincipalRef
-    content: str = ""
-    attachments: tuple[AttachmentRef, ...] = ()
-    invocation_target: InvocationTarget | None = None
-    conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
-    owner: PrincipalRef | None = None
-    request_id: str = Field(default_factory=new_id, min_length=1, max_length=128)
-    input_message_id: str | None = Field(default=None, min_length=1, max_length=64)
-    idempotency_key: str | None = Field(default=None, min_length=1, max_length=128)
-    conversation_title: str = Field(default="", max_length=256)
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-    @model_validator(mode="after")
-    def require_input(self) -> TurnRequest:
-        """Require text, an image, or a structured Skill/Scene target."""
-
-        if not self.content.strip() and not self.attachments and self.invocation_target is None:
-            raise ValueError("content or attachments is required.")
-        return self
-
-
-class AskAnswer(BaseModel):
-    """Caller response that resumes one suspended Ask tool call."""
-
-    model_config = ConfigDict(frozen=True)
-
-    ask_id: str = Field(min_length=1, max_length=128)
-    answers: dict[str, str | list[str]] = Field(default_factory=dict)
-    status: Literal["answered", "skipped"] = "answered"
-    metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class TurnBindings(BaseModel):
-    """Already-authorized capabilities injected by the host for one turn."""
-
-    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
-
-    model: SkipValidation[ChatModel | None] = None
-    model_provider: SkipValidation[ChatModelProvider | None] = None
-    workspace: SkipValidation[WorkspaceSession]
-    tool_set: SkipValidation[ToolSet] = Field(default_factory=ToolSet)
-    tool_runtime: ToolRuntimeBindings = Field(default_factory=ToolRuntimeBindings)
-    prompt: SystemPrompt = Field(default_factory=build_system_prompt)
-    skill_catalog: SkipValidation[SkillCatalog | None] = None
-    scene_catalog: SkipValidation[SceneCatalog | None] = None
-    skill_runtime_variables: SkipValidation[RuntimeVariableProvider | None] = None
-    attachment_loader: SkipValidation[AttachmentLoader | None] = None
-    max_visible_skills: int = Field(default=256, ge=1)
-    max_skill_listing_bytes: int = Field(default=256 * 1024, ge=1)
-    max_iterations: int = Field(default=20, ge=1)
-    compaction_policy: CompactionPolicy | None = None
-    compaction_model: SkipValidation[CompactionModel | None] = None
-    compaction_model_provider: SkipValidation[CompactionModelProvider | None] = None
-    model_trace_sink: SkipValidation[ModelTraceSink | None] = None
-
-    @model_validator(mode="after")
-    def validate_model_bindings(self) -> TurnBindings:
-        """Require one main model source and at most one compaction model source."""
-
-        if (self.model is None) == (self.model_provider is None):
-            raise ValueError("Exactly one of model or model_provider is required.")
-        if self.compaction_model is not None and self.compaction_model_provider is not None:
-            raise ValueError(
-                "compaction_model and compaction_model_provider cannot both be configured."
-            )
-        return self
-
-
-type TurnBindingsFactory = Callable[[], Awaitable[TurnBindings]]
-
-
-class PreparedAgentTurn(BaseModel):
-    """Caller input plus eager or deferred capabilities prepared by one host."""
-
-    model_config = ConfigDict(frozen=True, arbitrary_types_allowed=True)
-
-    request: TurnRequest
-    bindings: TurnBindings | None = None
-    bindings_factory: SkipValidation[TurnBindingsFactory | None] = None
-
-    @model_validator(mode="after")
-    def validate_bindings(self) -> PreparedAgentTurn:
-        """Require one eager or deferred authorized capability binding."""
-
-        if (self.bindings is None) == (self.bindings_factory is None):
-            raise ValueError("Exactly one of bindings or bindings_factory is required.")
-        return self
-
-
-class RuntimeCompactionBoundary(BaseModel):
-    """Public identity and sequence boundary of the latest compacted history."""
-
-    model_config = ConfigDict(frozen=True)
-
-    compaction_id: str = Field(min_length=1, max_length=64)
-    generation: int = Field(ge=1)
-    through_sequence: int = Field(ge=1)
-
-
-class RuntimeConversationSnapshot(BaseModel):
-    """Current durable run, Ask and compacted-history projections."""
-
-    model_config = ConfigDict(frozen=True)
-
-    run: AgentRun | None = None
-    pending_ask: dict[str, Any] | None = None
-    compaction_boundary: RuntimeCompactionBoundary | None = None
-
-
-class TurnSession:
-    """Single-consumption handle returned before streamed execution begins."""
-
-    def __init__(
-        self,
-        *,
-        run: AgentRun,
-        replayed: bool,
-        stream_factory: Callable[[], AsyncIterator[RuntimeEvent]],
-    ) -> None:
-        self.run = run
-        self.replayed = replayed
-        self._stream_factory = stream_factory
-        self._consumed = False
-
-    @property
-    def run_id(self) -> str:
-        return self.run.run_id
-
-    @property
-    def conversation_id(self) -> str:
-        return self.run.conversation_id
-
-    async def stream(self) -> AsyncIterator[RuntimeEvent]:
-        """Stream this session exactly once."""
-
-        if self._consumed:
-            raise RuntimeError("A TurnSession stream can only be consumed once.")
-        self._consumed = True
-        async for event in self._stream_factory():
-            yield event
 
 
 class AgentRuntime:
@@ -294,7 +143,7 @@ class AgentRuntime:
     ) -> None:
         self._store = store
         self._run_lease = run_lease or InMemoryRunLease()
-        self._state_cache = state_cache
+        self._events = RuntimeEventWriter(store, state_cache)
         self._context = ConversationContextBuilder(
             store,
             keep_recent_tool_results=micro_compact_keep_recent_tool_results,
@@ -361,30 +210,12 @@ class AgentRuntime:
     async def cleanup_expired_pending_asks(self) -> int:
         """Resolve one cutoff's expired Ask states in stable keyset pages."""
 
-        expires_before = utc_now()
-        after: ConversationState | None = None
-        resolved_count = 0
-        while True:
-            states = await self._store.list_expired_states(
-                PENDING_ASK_STATE,
-                expires_before,
-                after=after,
-                limit=PENDING_ASK_CLEANUP_BATCH_SIZE,
-            )
-            if not states:
-                return resolved_count
-            for state in states:
-                run_id = str(state.payload.get("run_id") or "")
-                run = await self._store.get_run(run_id) if run_id else None
-                if run is None or run.status is not AgentRunStatus.WAITING_INPUT:
-                    continue
-                if not await self._waiting_run_is_unowned(run):
-                    continue
-                if await self._resolve_pending_ask(run, state, reason="expired") is not None:
-                    resolved_count += 1
-            after = states[-1]
-            if len(states) < PENDING_ASK_CLEANUP_BATCH_SIZE:
-                return resolved_count
+        return await cleanup_expired_pending_asks(
+            self._store,
+            self._events,
+            self._run_lease,
+            log=logger,
+        )
 
     async def _run_pending_ask_cleanup(self) -> None:
         while True:
@@ -424,6 +255,11 @@ class AgentRuntime:
         expected_owner = request.owner or request.invoker
         self._require_subscriber(request.invoker, expected_owner)
         self._require_principal(expected_owner, conversation.owner)
+        if conversation.conversation_type != "main":
+            raise SafeExecutionError(
+                code="subagent_conversation_read_only",
+                message="Subagent history cannot be continued as a main conversation.",
+            )
         proposed = AgentRun(
             run_id=request.run_id or new_id(),
             conversation_id=conversation.conversation_id,
@@ -442,7 +278,7 @@ class AgentRuntime:
                 "attachments": [value.to_message_payload() for value in request.attachments],
             },
             model_snapshot=(
-                _model_snapshot(bindings.model)
+                model_snapshot(bindings.model)
                 if bindings is not None and bindings.model is not None
                 else {}
             ),
@@ -450,7 +286,7 @@ class AgentRuntime:
         run = await self._store.create_run(proposed)
         replayed = run.run_id != proposed.run_id and run.status is not AgentRunStatus.PENDING
 
-        def factory() -> AsyncIterator[RuntimeEvent]:
+        def factory() -> AsyncGenerator[RuntimeEvent, None]:
             if replayed:
                 return self._replay(run)
             return self._execute(
@@ -488,15 +324,18 @@ class AgentRuntime:
         if request_id is not None:
             run = run.model_copy(update={"request_id": request_id})
 
-        async def stream() -> AsyncIterator[RuntimeEvent]:
-            async for event in self._execute(
-                run,
-                bindings,
-                bindings_factory=bindings_factory,
-                expected=(AgentRunStatus.WAITING_INPUT,),
-                answer=answer,
-            ):
-                yield event
+        async def stream() -> AsyncGenerator[RuntimeEvent, None]:
+            async with aclosing(
+                self._execute(
+                    run,
+                    bindings,
+                    bindings_factory=bindings_factory,
+                    expected=(AgentRunStatus.WAITING_INPUT,),
+                    answer=answer,
+                )
+            ) as events:
+                async for event in events:
+                    yield event
 
         return TurnSession(run=run, replayed=False, stream_factory=stream)
 
@@ -558,7 +397,8 @@ class AgentRuntime:
                         )
                     except ConcurrentWriteError:
                         run = await self._store.get_latest_run(conversation_id) or run
-        state = await self._get_state(
+        await self._store.reconcile_subagent_runs(conversation_id)
+        state = await self._events.get_state(
             conversation_id,
             PENDING_ASK_STATE,
             include_expired=True,
@@ -566,7 +406,7 @@ class AgentRuntime:
         if (
             run is not None
             and run.status is AgentRunStatus.WAITING_INPUT
-            and not _valid_pending_ask_state(state, run.run_id)
+            and not valid_pending_ask_state(state, run.run_id)
         ):
             repaired = False
             try:
@@ -582,7 +422,7 @@ class AgentRuntime:
                 run = await self._store.get_latest_run(conversation_id) or run
             if repaired and state is not None:
                 try:
-                    await self._delete_state(
+                    await self._events.delete_state(
                         conversation_id,
                         PENDING_ASK_STATE,
                         expected_revision=state.revision,
@@ -619,7 +459,7 @@ class AgentRuntime:
                         compaction_boundary=compaction_boundary,
                     )
             run = await self._store.get_latest_run(conversation_id)
-            state = await self._get_state(
+            state = await self._events.get_state(
                 conversation_id,
                 PENDING_ASK_STATE,
                 include_expired=True,
@@ -631,7 +471,11 @@ class AgentRuntime:
             and run.status is AgentRunStatus.WAITING_INPUT
             and state.payload.get("run_id") == run.run_id
         ):
-            pending_ask = {key: value for key, value in state.payload.items() if key != "run_id"}
+            pending_ask = {
+                key: value
+                for key, value in state.payload.items()
+                if key not in {"run_id", "scene_asset_key"}
+            }
             if state.expires_at is not None:
                 pending_ask["expires_at"] = state.expires_at.isoformat()
         return RuntimeConversationSnapshot(
@@ -641,15 +485,7 @@ class AgentRuntime:
         )
 
     async def _waiting_run_is_unowned(self, run: AgentRun) -> bool:
-        try:
-            status = await self._run_lease.status(run.conversation_id, run.run_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.error(
-                "Unable to reconcile Pending Ask coordination state exception_type=%s",
-                type(exc).__name__,
-            )
-            return False
-        return status is RunLeaseStatus.LOST
+        return await waiting_run_is_unowned(self._run_lease, run, log=logger)
 
     async def interrupt_conversation(
         self,
@@ -732,9 +568,9 @@ class AgentRuntime:
                 expected=(AgentRunStatus.WAITING_INPUT,),
                 status=AgentRunStatus.CANCELLED,
             )
-            state = await self._get_state(run.conversation_id, PENDING_ASK_STATE)
+            state = await self._events.get_state(run.conversation_id, PENDING_ASK_STATE)
             if state is not None:
-                await self._delete_state(
+                await self._events.delete_state(
                     run.conversation_id,
                     PENDING_ASK_STATE,
                     expected_revision=state.revision,
@@ -789,7 +625,7 @@ class AgentRuntime:
         answer: AskAnswer | None = None,
         append_input: bool = False,
         attachments: Sequence[AttachmentRef] = (),
-    ) -> AsyncIterator[RuntimeEvent]:
+    ) -> AsyncGenerator[RuntimeEvent, None]:
         try:
             lease = await self._admission.acquire()
         except AsyncAdmissionCapacityExceededError:
@@ -810,21 +646,26 @@ class AgentRuntime:
             return
         terminal_event: RuntimeEvent | None = None
         async with lease:
-            async for event in self._execute_admitted(
-                run,
-                bindings,
-                bindings_factory=bindings_factory,
-                expected=expected,
-                answer=answer,
-                append_input=append_input,
-                attachments=attachments,
-            ):
-                if isinstance(event, (AskRequested, AssistantFinal, ExecutionError)):
-                    if terminal_event is not None:
-                        raise RuntimeError("Agent Runtime emitted more than one terminal event.")
-                    terminal_event = event
-                else:
-                    yield event
+            async with aclosing(
+                self._execute_admitted(
+                    run,
+                    bindings,
+                    bindings_factory=bindings_factory,
+                    expected=expected,
+                    answer=answer,
+                    append_input=append_input,
+                    attachments=attachments,
+                )
+            ) as events:
+                async for event in events:
+                    if isinstance(event, (AskRequested, AssistantFinal, ExecutionError)):
+                        if terminal_event is not None:
+                            raise RuntimeError(
+                                "Agent Runtime emitted more than one terminal event."
+                            )
+                        terminal_event = event
+                    else:
+                        yield event
         if terminal_event is not None:
             yield terminal_event
 
@@ -838,7 +679,8 @@ class AgentRuntime:
         answer: AskAnswer | None = None,
         append_input: bool = False,
         attachments: Sequence[AttachmentRef] = (),
-    ) -> AsyncIterator[RuntimeEvent]:
+    ) -> AsyncGenerator[RuntimeEvent, None]:
+        acquired_at = asyncio.get_running_loop().time()
         if not await self._run_lease.acquire(run.conversation_id, run.run_id):
             error = ExecutionError(
                 code="concurrent_run",
@@ -855,245 +697,178 @@ class AgentRuntime:
                     )
             yield error
             return
-        conversation = await self._store.get_conversation(run.conversation_id)
-        if conversation is None or conversation.status is not ConversationStatus.ACTIVE:
+        renewal_lost = asyncio.Event()
+        ttl = self._run_lease.ttl_seconds
+        valid_until = acquired_at + ttl if ttl is not None else None
+        conversation = None
+        if valid_until is None or asyncio.get_running_loop().time() < valid_until:
+            deadline = asyncio.timeout_at(valid_until)
+            try:
+                async with deadline:
+                    conversation = await self._store.get_conversation(run.conversation_id)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+        if valid_until is not None and asyncio.get_running_loop().time() >= valid_until:
+            renewal_lost.set()
+        if (
+            renewal_lost.is_set()
+            or conversation is None
+            or conversation.status is not ConversationStatus.ACTIVE
+        ):
             error = ExecutionError(
-                code="conversation_not_active",
-                message="Conversation does not exist or is not active for this actor.",
+                code="run_lease_lost" if renewal_lost.is_set() else "conversation_not_active",
+                message=(
+                    "Agent run coordination was lost."
+                    if renewal_lost.is_set()
+                    else "Conversation does not exist or is not active for this actor."
+                ),
             )
-            with suppress(ConcurrentWriteError):
-                await self._store.transition_run(
-                    run.run_id,
-                    expected=expected,
-                    status=AgentRunStatus.FAILED,
-                    error_code=error.code,
-                    error_message=error.message,
-                )
-            await self._run_lease.release(run.conversation_id, run.run_id)
+            if answer is None:
+                with suppress(ConcurrentWriteError):
+                    await self._store.transition_run(
+                        run.run_id,
+                        expected=expected,
+                        status=AgentRunStatus.FAILED,
+                        error_code=error.code,
+                        error_message=error.message,
+                    )
+            await self._release_run_lease(run, renewal_lost)
             yield error
             return
         owner_task = asyncio.current_task()
         if owner_task is None:
-            await self._run_lease.release(run.conversation_id, run.run_id)
+            await self._release_run_lease(run, renewal_lost)
             raise RuntimeError("Agent turn must execute inside an asyncio task.")
         cancel_requested = asyncio.Event()
-        renewal_lost = asyncio.Event()
+        execution_finished = asyncio.Event()
         active_key = (run.conversation_id, run.run_id)
         self._active_turns[active_key] = (owner_task, cancel_requested, renewal_lost)
-        renewal_task = self._start_renewal(run, renewal_lost, owner_task)
+        renewal_task = self._start_renewal(
+            run,
+            renewal_lost,
+            owner_task,
+            acquired_at=acquired_at,
+            execution_finished=execution_finished,
+        )
         monitor_task = self._start_lease_monitor(
             run,
             cancel_requested,
             renewal_lost,
             owner_task,
+            execution_finished=execution_finished,
         )
-        image_stack = AsyncExitStack()  # noqa
+        turn_stack = AsyncExitStack()  # noqa
+        # Registered first, so ownership is released after all turn resources. The
+        # stack runs every callback even if an earlier resource fails to close.
+        turn_stack.push_async_callback(self._release_run_lease, run, renewal_lost)
+        turn_stack.callback(self._active_turns.pop, active_key, None)
+        for background_task in (monitor_task, renewal_task):
+            if background_task is not None:
+                turn_stack.push_async_callback(stop_background_task, background_task)
         terminal_event: RuntimeEvent | None = None
         try:
             pending_state = None
-            if answer is not None:
+            if answer is None:
+                await self._start_admitted_run(run, expected, conversation.active_run_id)
+                if append_input:
+                    await self._resolve_pending_ask_before_new_input(run)
+            else:
                 pending_state = await self._validate_ask_answer(run, answer)
-            await self._store.transition_run(
-                run.run_id,
-                expected=expected,
-                status=AgentRunStatus.RUNNING,
-                expected_active_run_id=conversation.active_run_id,
-            )
-            if append_input:
-                await self._resolve_pending_ask_before_new_input(run)
             if bindings is None:
                 if bindings_factory is None:
                     raise RuntimeError("Turn bindings are not configured.")
                 bindings = await bindings_factory()
+            if bindings.model_request_context is not None:
+                turn_stack.push_async_callback(bindings.model_request_context.aclose)
+            turn_context = TurnContext(
+                run=run,
+                bindings=bindings,
+                store=self._store,
+                events=self._events,
+                history=self._context,
+                compaction=self._compaction,
+                image_payload_manager=self._image_payload_manager,
+            )
             if answer is not None and pending_state is not None:
+                try:
+                    await turn_context.prepare_ask_resources(
+                        str(pending_state.payload.get("scene_asset_key") or "")
+                    )
+                except (SceneUnavailableError, SkillUnavailableError, SafeExecutionError) as exc:
+                    yield known_execution_error(exc)
+                    return
+                await self._start_admitted_run(run, expected, conversation.active_run_id)
                 yield await self._apply_ask_answer(run, answer, pending_state)
-            skill_state = await self._get_state(run.conversation_id, SKILL_STATE)
-            skill_payload = _dict(skill_state.payload) if skill_state is not None else {}
-            skill_registry: SkillRegistry | None = None
-            current_input_message = None
-            if append_input:
-                preparation = await prepare_skill_turn(
-                    metadata=_dict(run.input_snapshot.get("metadata")),
-                    invocation_target=_invocation_target(
-                        run.input_snapshot.get("invocation_target")
-                    ),
-                    tool_context=bindings.tool_runtime.create_context(
-                        conversation_id=run.conversation_id,
-                        run_id=run.run_id,
-                        workspace=bindings.workspace,
-                    ),
-                    skill_catalog=bindings.skill_catalog,
-                    scene_catalog=bindings.scene_catalog,
-                    persisted_state=skill_payload,
-                    max_visible_skills=bindings.max_visible_skills,
-                    max_skill_listing_bytes=bindings.max_skill_listing_bytes,
-                    runtime_variables=bindings.skill_runtime_variables,
-                )
-                skill_registry = preparation.registry
-                input_values: dict[str, Any] = {
-                    "role": MessageRole.USER,
-                    "kind": MessageKind.INPUT,
-                    "content": str(run.input_snapshot.get("content") or ""),
-                    "payload": {
-                        **preparation.input_metadata,
-                        **(
-                            {"attachments": [value.to_message_payload() for value in attachments]}
-                            if attachments
-                            else {}
-                        ),
-                    },
-                    "run_id": run.run_id,
-                    "request_id": run.request_id,
-                }
-                input_message_id = run.input_snapshot.get("input_message_id")
-                if isinstance(input_message_id, str) and input_message_id:
-                    input_values["message_id"] = input_message_id
-                input_message = NewConversationMessage.model_validate(input_values)
-                prepared_messages = tuple(
-                    value.model_copy(update={"run_id": run.run_id, "request_id": run.request_id})
-                    for value in (
-                        input_message,
-                        *(_new_meta_message(value) for value in preparation.messages),
-                    )
-                )
-                persisted_input = await self._store.append_messages_for_run(
-                    run.run_id,
-                    prepared_messages,
-                )
-                if persisted_input is None:
-                    raise ConcurrentWriteError("Run ownership was lost before input persistence.")
-                skill_payload = preparation.state
-                if preparation.state_dirty:
-                    skill_state = await self._persist_skill_state(
-                        run,
-                        skill_payload,
-                        skill_state,
-                    )
-                if preparation.input_metadata.get("llm_ignore") is not True:
-                    content = str(run.input_snapshot.get("content") or "")
-                    if attachments:
-                        if bindings.attachment_loader is None:
-                            raise RuntimeError("Chat attachment loader is not configured.")
-                        current_input_message = await image_stack.enter_async_context(
-                            self._image_payload_manager.prepare(
-                                content,
-                                attachments,
-                                bindings.attachment_loader,
-                            )
-                        )
-                    else:
-                        current_input_message = Message.user(content)
-            elif bindings.skill_catalog is not None:
-                skill_registry = await SkillRegistry.load(
-                    bindings.skill_catalog,
-                    max_visible_skills=bindings.max_visible_skills,
-                )
-            registry = bind_skill_tool(
-                bindings.tool_set,
-                skill_registry,
-                runtime_variables=bindings.skill_runtime_variables,
-            )
-            file_state = await self._get_state(run.conversation_id, FILE_STATE)
-            file_state_cache = (
-                FileStateCache.from_payload(file_state.payload)
-                if file_state is not None
-                else FileStateCache()
-            )
-            if (
-                append_input
-                and bindings.compaction_policy is not None
-                and (
-                    bindings.compaction_model is not None
-                    or bindings.compaction_model_provider is not None
-                )
-            ):
-                compaction_model = bindings.compaction_model
-                if compaction_model is None:
-                    assert bindings.compaction_model_provider is not None
-                    compaction_model = await bindings.compaction_model_provider.resolve()
-                skill_before_compaction = deepcopy(skill_payload)
-                compact_result: FullCompactResult | None = None
-                async for compact_event in self._compaction.prepare_events(
-                    run.conversation_id,
-                    run_id=run.run_id,
-                    request_id=run.request_id,
-                    system_prompt=bindings.prompt.full,
-                    current_input_message=current_input_message,
-                    tools=registry.all(),
-                    policy=bindings.compaction_policy,
-                    model=compaction_model,
-                    file_state_cache=file_state_cache,
-                    skill_state=skill_payload,
-                    reserved_context_tokens=(
-                        SELECTED_SCENE_TOKEN_RESERVE
-                        if append_input and _has_selected_scene(run.input_snapshot)
-                        else 0
-                    ),
-                ):
-                    if isinstance(compact_event, FullCompactProgress):
-                        yield compact_event
-                    else:
-                        compact_result = compact_event
-                if compact_result is None:
-                    raise RuntimeError("Full Compact completed without a result.")
-                messages = list(compact_result.messages)
-                if compact_result.compacted:
-                    await self._invalidate_cached_states(
-                        run.conversation_id,
-                        compact_result.changed_state_kinds,
-                    )
-                    file_state = await self._store.get_state(run.conversation_id, FILE_STATE)
-                    skill_state = await self._store.get_state(run.conversation_id, SKILL_STATE)
-                else:
-                    file_state = await self._persist_file_state(
-                        run,
-                        file_state_cache,
-                        file_state,
-                    )
-                    if skill_payload != skill_before_compaction:
-                        skill_state = await self._persist_skill_state(
-                            run,
-                            skill_payload,
-                            skill_state,
-                        )
-            else:
-                messages = await self._context.build(
-                    run.conversation_id,
-                    system_prompt=bindings.prompt.full,
-                    file_state_cache=file_state_cache,
-                    skip_input_run_id=run.run_id if append_input else "",
-                    current_input_message=current_input_message,
-                )
-                file_state = await self._persist_file_state(
-                    run,
-                    file_state_cache,
-                    file_state,
-                )
+            async with aclosing(
+                turn_context.prepare(turn_stack, append_input=append_input, attachments=attachments)
+            ) as preparation:
+                async for progress in preparation:
+                    yield progress
+            registry = turn_context.registry
+            subagent_events = SubagentEventChannel()
             executor = ToolExecutor(
                 registry,
                 bindings.tool_runtime.create_context(
                     conversation_id=run.conversation_id,
                     run_id=run.run_id,
                     workspace=bindings.workspace,
-                    file_state_cache=file_state_cache,
-                ),
+                    file_state_cache=turn_context.file_state_cache,
+                ).model_copy(update={"subagent_event_sink": subagent_events.publish}),
             )
             engine = AgentEngine(
                 model=bindings.model,
                 model_provider=bindings.model_provider,
                 tool_executor=executor,
                 model_trace_sink=bindings.model_trace_sink,
+                model_request_context=bindings.model_request_context,
+                context_maintenance=turn_context.maintain,
+                context_hard_limit_percent=(
+                    bindings.compaction_policy.hard_limit_percent
+                    if bindings.compaction_policy is not None
+                    else DEFAULT_CONTEXT_HARD_LIMIT_PERCENT
+                ),
             )
             terminal = False
-            async for event in engine.execute(
-                ExecutionRequest(
-                    messages=tuple(messages),
-                    tools=registry.all(),
-                    max_iterations=bindings.max_iterations,
+            engine_events = await turn_stack.enter_async_context(
+                aclosing(
+                    subagent_events.stream(
+                        engine.execute(
+                            ExecutionRequest(
+                                messages=tuple(turn_context.messages),
+                                tools=registry.all(),
+                                max_iterations=bindings.max_iterations,
+                            )
+                        )
+                    )
                 )
-            ):
+            )
+            checked_delta_message_id: str | None = None
+            async for event in engine_events:
                 if renewal_lost.is_set():
                     raise ConcurrentRunError("Run lease was lost during execution.")
+                if cancel_requested.is_set():
+                    cancelled = ExecutionError(
+                        code="cancelled",
+                        message="Conversation run interrupted.",
+                    )
+                    await self._store.transition_run(
+                        run.run_id,
+                        expected=(AgentRunStatus.RUNNING,),
+                        status=AgentRunStatus.CANCELLED,
+                    )
+                    terminal_event = cancelled
+                    terminal = True
+                    break
+                if isinstance(event, (FullCompactProgress, SubagentEvent)):
+                    yield event
+                    continue
+                if (
+                    isinstance(event, AssistantDelta)
+                    and event.message_id == checked_delta_message_id
+                ):
+                    yield event
+                    continue
                 lease_status = await self._run_lease.status(run.conversation_id, run.run_id)
                 if lease_status is RunLeaseStatus.CANCEL_REQUESTED:
                     cancelled = ExecutionError(
@@ -1110,12 +885,12 @@ class AgentRuntime:
                     break
                 if lease_status is RunLeaseStatus.LOST:
                     raise ConcurrentRunError("Run lease was lost during execution.")
+                if isinstance(event, AssistantDelta):
+                    checked_delta_message_id = event.message_id
+                    yield event
+                    continue
                 if isinstance(event, ToolResultEvent):
-                    file_state = await self._persist_file_state(
-                        run,
-                        file_state_cache,
-                        file_state,
-                    )
+                    await turn_context.persist_file_state()
                 finish_status = None
                 finish_error_code = ""
                 finish_error_message = ""
@@ -1125,25 +900,21 @@ class AgentRuntime:
                     finish_status = AgentRunStatus.FAILED
                     finish_error_code = event.code
                     finish_error_message = event.message
-                await self._persist_event(
+                await self._events.persist(
                     run,
                     event,
                     registry,
                     finish_status=finish_status,
                     error_code=finish_error_code,
                     error_message=finish_error_message,
+                    ask_scene_asset_key=(
+                        turn_context.active_scene_asset_key
+                        if isinstance(event, AskRequested)
+                        else ""
+                    ),
                 )
                 if isinstance(event, ToolResultEvent):
-                    invocation = event.result.extra.get("skill_invocation")
-                    if isinstance(invocation, dict) and record_skill_invocation(
-                        skill_payload,
-                        invocation,
-                    ):
-                        skill_state = await self._persist_skill_state(
-                            run,
-                            skill_payload,
-                            skill_state,
-                        )
+                    await turn_context.record_tool_result(event.result)
                 if isinstance(event, AskRequested):
                     terminal = True
                     terminal_event = event
@@ -1178,7 +949,7 @@ class AgentRuntime:
                     message="Agent run coordination was lost.",
                 )
                 with suppress(ConcurrentWriteError):
-                    await self._persist_event(
+                    await self._events.persist(
                         run,
                         error,
                         ToolSet(),
@@ -1193,6 +964,8 @@ class AgentRuntime:
             SafeExecutionError,
             ContextCompactionFailedError,
             ContextLimitExceededError,
+            SceneUnavailableError,
+            SkillUnavailableError,
             SkillCapacityExceededError,
             ImageCapacityExceededError,
             ModelAuthenticationError,
@@ -1203,7 +976,7 @@ class AgentRuntime:
             ModelUnavailableError,
             MessageWriteConflictError,
         ) as exc:
-            error = _known_execution_error(exc)
+            error = known_execution_error(exc)
             if isinstance(exc, ModelInvocationError) and logger.isEnabledFor(logging.DEBUG):
                 logger.debug(
                     "MODEL_CALL_FAILED run_id=%s conversation_id=%s request_id=%s "
@@ -1212,11 +985,11 @@ class AgentRuntime:
                     run.conversation_id,
                     run.request_id,
                     error.code,
-                    _model_failure_http_status(exc),
-                    _safe_exception_chain(exc),
+                    model_failure_http_status(exc),
+                    safe_exception_chain(exc),
                 )
             with suppress(ConcurrentWriteError):
-                await self._persist_event(
+                await self._events.persist(
                     run,
                     error,
                     ToolSet(),
@@ -1233,9 +1006,9 @@ class AgentRuntime:
         except (AskExpiredError, AskNotPendingError):
             raise
         except Exception as exc:
-            error = _internal_error("Agent turn failed.")
+            error = internal_error("Agent turn failed.", log=logger)
             with suppress(ConcurrentWriteError):
-                await self._persist_event(
+                await self._events.persist(
                     run,
                     error,
                     ToolSet(),
@@ -1245,81 +1018,33 @@ class AgentRuntime:
                 )
             terminal_event = error
         finally:
-            await image_stack.aclose()
-            if renewal_task is not None:
-                renewal_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await renewal_task
-            if monitor_task is not None:
-                monitor_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await monitor_task
-            self._active_turns.pop(active_key, None)
-            await self._run_lease.release(run.conversation_id, run.run_id)
+            # Keep lease tasks alive until resources close, but ownership loss must
+            # not cancel cleanup and discard an already persisted terminal result.
+            execution_finished.set()
+            await finish_before_cancelling(turn_stack.aclose())
         if terminal_event is not None:
             yield terminal_event
+
+    async def _start_admitted_run(
+        self, run: AgentRun, expected: Sequence[AgentRunStatus], active_run_id: str | None
+    ) -> None:
+        await self._store.transition_run(
+            run.run_id,
+            expected=expected,
+            status=AgentRunStatus.RUNNING,
+            expected_active_run_id=active_run_id,
+        )
+        await self._store.reconcile_subagent_runs(run.conversation_id)
 
     async def _validate_ask_answer(
         self,
         run: AgentRun,
         answer: AskAnswer,
     ) -> ConversationState:
-        state = await self._get_state(
-            run.conversation_id,
-            PENDING_ASK_STATE,
-            include_expired=True,
-        )
-        if state is None or state.payload.get("run_id") != run.run_id:
-            raise AskNotPendingError("Pending Ask state does not exist.")
-        if state.expires_at is not None and state.expires_at <= utc_now():
-            resolved = await self._resolve_pending_ask(
-                run,
-                state,
-                reason="expired",
-            )
-            if resolved is None:
-                raise AskNotPendingError("Pending Ask state changed before expiration.")
-            raise AskExpiredError("The pending Ask request has expired.")
-        if state.payload.get("ask_id") != answer.ask_id:
-            raise AskNotPendingError("ask_id does not match the pending request.")
-        return state
+        return await validate_ask_answer(self._store, self._events, run, answer)
 
     async def _resolve_pending_ask_before_new_input(self, run: AgentRun) -> None:
-        state = await self._get_state(
-            run.conversation_id,
-            PENDING_ASK_STATE,
-            include_expired=True,
-        )
-        if state is None:
-            return
-        pending_run_id = str(state.payload.get("run_id") or "")
-        if not pending_run_id or pending_run_id == run.run_id:
-            await self._delete_state_for_run(
-                run.run_id,
-                run.conversation_id,
-                PENDING_ASK_STATE,
-                expected_revision=state.revision,
-            )
-            return
-        pending_run = await self._store.get_run(pending_run_id)
-        reason: Literal["expired", "new_user_input"] = (
-            "expired"
-            if state.expires_at is not None and state.expires_at <= utc_now()
-            else "new_user_input"
-        )
-        if pending_run is not None and pending_run.status is AgentRunStatus.WAITING_INPUT:
-            await self._resolve_pending_ask(
-                pending_run,
-                state,
-                reason=reason,
-            )
-            return
-        await self._delete_state_for_run(
-            run.run_id,
-            run.conversation_id,
-            PENDING_ASK_STATE,
-            expected_revision=state.revision,
-        )
+        await resolve_pending_ask_before_new_input(self._store, self._events, run)
 
     async def _resolve_pending_ask(
         self,
@@ -1328,29 +1053,7 @@ class AgentRuntime:
         *,
         reason: Literal["expired", "new_user_input"],
     ) -> AgentRun | None:
-        payload = _pending_ask_resolution_payload(reason)
-        resolved = await self._store.resolve_pending_ask(
-            run.run_id,
-            state_revision=state.revision,
-            message=NewConversationMessage(
-                role=MessageRole.TOOL,
-                kind=MessageKind.TOOL_RESULT,
-                payload={
-                    "tool_call_id": str(state.payload.get("tool_call_id") or ""),
-                    "tool_name": str(state.payload.get("tool_name") or "ask_user"),
-                    "result": payload,
-                    "is_error": False,
-                },
-                run_id=run.run_id,
-                request_id=run.request_id,
-            ),
-            error_code="ask_expired" if reason == "expired" else "ask_cancelled",
-            error_message=payload["error"],
-        )
-        if resolved is not None and self._state_cache is not None:
-            with suppress(Exception):
-                await self._state_cache.delete(run.conversation_id, PENDING_ASK_STATE)
-        return resolved
+        return await resolve_pending_ask(self._store, self._events, run, state, reason=reason)
 
     async def _apply_ask_answer(
         self,
@@ -1358,178 +1061,9 @@ class AgentRuntime:
         answer: AskAnswer,
         state: ConversationState,
     ) -> ToolResultEvent:
-        skipped = answer.status == "skipped"
-        payload = {
-            "answers": answer.answers,
-            "annotations": {},
-            "metadata": {"status": answer.status, "skipped": skipped},
-            "error": "",
-        }
-        call = ToolCall(
-            tool_call_id=str(state.payload.get("tool_call_id") or ""),
-            name=str(state.payload.get("tool_name") or "ask_user"),
-        )
-        result = ToolResult(output=payload)
-        committed = await self._store.commit_ask_answer(
-            run.run_id,
-            state_revision=state.revision,
-            message=NewConversationMessage(
-                role=MessageRole.TOOL,
-                kind=MessageKind.TOOL_RESULT,
-                content=_json(result.output_payload()),
-                payload={
-                    "tool_call_id": call.tool_call_id,
-                    "tool_name": call.name,
-                    "result": result.output_payload(),
-                    "is_error": False,
-                },
-                run_id=run.run_id,
-                request_id=run.request_id,
-            ),
-        )
-        if not committed:
-            raise ConcurrentWriteError("Pending Ask state changed before answer was committed.")
-        if self._state_cache is not None:
-            with suppress(Exception):
-                await self._state_cache.delete(run.conversation_id, PENDING_ASK_STATE)
-        return ToolResultEvent(call=call, result=result)
+        return await apply_ask_answer(self._store, self._events, run, answer, state)
 
-    async def _persist_event(
-        self,
-        run: AgentRun,
-        event: AgentEvent,
-        registry: ToolSet,
-        *,
-        finish_status: AgentRunStatus | None = None,
-        error_code: str = "",
-        error_message: str = "",
-    ) -> None:
-        message: NewConversationMessage | None = None
-        additional_messages: tuple[NewConversationMessage, ...] = ()
-        if isinstance(event, AssistantDelta):
-            return
-        if isinstance(event, AssistantIntermediate):
-            if not event.content.strip():
-                return
-            message = NewConversationMessage(
-                message_id=event.message_id,
-                role=MessageRole.ASSISTANT,
-                kind=MessageKind.ASSISTANT,
-                content=event.content,
-                payload={"final": True, "llm_ignore": True},
-            )
-        elif isinstance(event, AssistantFinal):
-            message = NewConversationMessage(
-                message_id=event.message_id,
-                role=MessageRole.ASSISTANT,
-                kind=MessageKind.ASSISTANT,
-                content=event.content,
-                payload={"final": True},
-            )
-        elif isinstance(event, ToolUse):
-            message = NewConversationMessage(
-                message_id=event.message_id,
-                role=MessageRole.ASSISTANT,
-                kind=MessageKind.TOOL_USE,
-                content=event.assistant_text,
-                payload={
-                    "assistant_message_id": event.assistant_message_id,
-                    "tool_call_id": event.call.tool_call_id,
-                    "tool_name": event.call.name,
-                    "arguments": event.call.arguments,
-                },
-            )
-        elif isinstance(event, ToolResultEvent):
-            persisted = _persisted_tool_result(event.call, event.result, registry)
-            selected_tool = registry.get(event.call.name)
-            content = str(persisted.get("error") or "") if event.result.is_error else ""
-            payload = {
-                "tool_call_id": event.call.tool_call_id,
-                "tool_name": event.call.name,
-                "result": persisted,
-                "is_error": event.result.is_error,
-                "extra": event.result.extra,
-                "trace_result": (selected_tool.trace_result if selected_tool is not None else True),
-            }
-            protected = (
-                selected_tool is not None
-                and selected_tool.persistence_policy is PersistencePolicy.PROTECTED
-            )
-            message = NewConversationMessage(
-                message_id=event.message_id,
-                role=MessageRole.TOOL,
-                kind=MessageKind.TOOL_RESULT,
-                content="" if protected else content,
-                payload={} if protected else payload,
-                protected_body=(
-                    ProtectedMessageBody(content=content, payload=payload) if protected else None
-                ),
-            )
-            additional_messages = tuple(
-                _new_meta_message(value) for value in event.result.new_messages
-            )
-        elif isinstance(event, AskRequested):
-            expires_at = utc_now() + timedelta(seconds=event.timeout_seconds)
-            state = ConversationState(
-                conversation_id=run.conversation_id,
-                kind=PENDING_ASK_STATE,
-                revision=1,
-                payload={
-                    "run_id": run.run_id,
-                    "ask_id": event.ask_id,
-                    "request_id": run.request_id,
-                    "tool_call_id": event.call.tool_call_id,
-                    "tool_name": event.call.name,
-                    "questions": event.questions,
-                    "timeout_seconds": event.timeout_seconds,
-                },
-                expires_at=expires_at,
-            )
-            message = NewConversationMessage(
-                message_id=event.message_id,
-                role=MessageRole.ASSISTANT,
-                kind=MessageKind.ASK,
-                payload={**state.payload, "expires_at": expires_at.isoformat(), "llm_ignore": True},
-                run_id=run.run_id,
-                request_id=run.request_id,
-            )
-            committed = await self._store.commit_pending_ask(
-                run.run_id,
-                state=state,
-                message=message,
-            )
-            if committed is None:
-                raise ConcurrentWriteError("Run or Pending Ask state changed before suspension.")
-            if self._state_cache is not None:
-                with suppress(Exception):
-                    await self._state_cache.set(state)
-            return
-        elif isinstance(event, ExecutionError):
-            payload = {"error": event.message, "code": event.code}
-            if event.error_id:
-                payload["error_id"] = event.error_id
-            message = NewConversationMessage(
-                message_id=event.message_id,
-                role=MessageRole.ASSISTANT,
-                kind=MessageKind.ERROR,
-                content=event.message,
-                payload=payload,
-            )
-        if message is not None:
-            persisted_messages = await self._store.append_messages_for_run(
-                run.run_id,
-                tuple(
-                    item.model_copy(update={"run_id": run.run_id, "request_id": run.request_id})
-                    for item in (message, *additional_messages)
-                ),
-                finish_status=finish_status,
-                error_code=error_code,
-                error_message=error_message,
-            )
-            if persisted_messages is None:
-                raise ConcurrentWriteError("Run ownership was lost before message persistence.")
-
-    async def _replay(self, run: AgentRun) -> AsyncIterator[AgentEvent]:
+    async def _replay(self, run: AgentRun) -> AsyncGenerator[AgentEvent, None]:
         messages = await self._store.list_messages_for_run(run.run_id)
         for message in messages:
             if (
@@ -1558,34 +1092,27 @@ class AgentRuntime:
                     message_id=message.message_id,
                 )
 
+    async def _release_run_lease(self, run: AgentRun, lost: asyncio.Event) -> None:
+        await release_run_lease(self._run_lease, run, lost, log=logger)
+
     def _start_renewal(
         self,
         run: AgentRun,
         lost: asyncio.Event,
         owner_task: asyncio.Task[Any],
+        *,
+        acquired_at: float,
+        execution_finished: asyncio.Event,
     ) -> asyncio.Task[None] | None:
-        interval = self._run_lease.renewal_interval_seconds
-        if interval is None:
-            return None
-
-        async def renew() -> None:
-            while True:
-                await asyncio.sleep(interval)
-                try:
-                    renewed = await self._run_lease.renew(run.conversation_id, run.run_id)
-                except Exception as exc:  # noqa: BLE001
-                    logger.error(
-                        "Agent run lease renewal failed; retrying exception_type=%s",
-                        type(exc).__name__,
-                    )
-                    continue
-                if renewed:
-                    continue
-                lost.set()
-                owner_task.cancel()
-                return
-
-        return asyncio.create_task(renew())
+        return start_renewal(
+            self._run_lease,
+            run,
+            lost,
+            owner_task,
+            acquired_at=acquired_at,
+            execution_finished=execution_finished,
+            log=logger,
+        )
 
     def _start_lease_monitor(
         self,
@@ -1593,175 +1120,17 @@ class AgentRuntime:
         cancel_requested: asyncio.Event,
         lost: asyncio.Event,
         owner_task: asyncio.Task[Any],
+        *,
+        execution_finished: asyncio.Event,
     ) -> asyncio.Task[None] | None:
-        interval = self._run_lease.monitor_interval_seconds
-        if interval is None:
-            return None
-
-        async def monitor() -> None:
-            while True:
-                await asyncio.sleep(interval)
-                try:
-                    status = await self._run_lease.status(run.conversation_id, run.run_id)
-                except Exception as exc:  # noqa: BLE001
-                    logger.error(
-                        "Agent run lease monitor failed; retrying exception_type=%s",
-                        type(exc).__name__,
-                    )
-                    continue
-                if status is RunLeaseStatus.ACTIVE:
-                    continue
-                if status is RunLeaseStatus.CANCEL_REQUESTED:
-                    cancel_requested.set()
-                else:
-                    lost.set()
-                owner_task.cancel()
-                return
-
-        return asyncio.create_task(monitor())
-
-    async def _get_state(
-        self,
-        conversation_id: str,
-        kind: str,
-        *,
-        include_expired: bool = False,
-    ) -> ConversationState | None:
-        if self._state_cache is not None and not include_expired:
-            try:
-                cached = await self._state_cache.get(conversation_id, kind)
-            except Exception:  # noqa: BLE001
-                cached = None
-            if cached is not None:
-                return cached
-        state = await self._store.get_state(
-            conversation_id,
-            kind,
-            include_expired=include_expired,
-        )
-        if state is not None and self._state_cache is not None and not include_expired:
-            with suppress(Exception):
-                await self._state_cache.set(state)
-        return state
-
-    async def _save_state(
-        self,
-        run_id: str,
-        state: ConversationState,
-        *,
-        expected_revision: int,
-    ) -> ConversationState:
-        stored = await self._store.save_state_for_run(
-            run_id,
-            state,
-            expected_revision=expected_revision,
-        )
-        if stored is None:
-            raise ConcurrentWriteError("Run ownership was lost before state persistence.")
-        if self._state_cache is not None:
-            with suppress(Exception):
-                await self._state_cache.set(stored)
-        return stored
-
-    async def _delete_state_for_run(
-        self,
-        run_id: str,
-        conversation_id: str,
-        kind: str,
-        *,
-        expected_revision: int | None = None,
-    ) -> None:
-        deleted = await self._store.delete_state_for_run(
-            run_id,
-            conversation_id,
-            kind,
-            expected_revision=expected_revision,
-        )
-        if not deleted:
-            raise ConcurrentWriteError("Run ownership was lost before state deletion.")
-        if self._state_cache is not None:
-            with suppress(Exception):
-                await self._state_cache.delete(conversation_id, kind)
-
-    async def _delete_state(
-        self,
-        conversation_id: str,
-        kind: str,
-        *,
-        expected_revision: int | None = None,
-    ) -> None:
-        await self._store.delete_state(
-            conversation_id,
-            kind,
-            expected_revision=expected_revision,
-        )
-        if self._state_cache is not None:
-            with suppress(Exception):
-                await self._state_cache.delete(conversation_id, kind)
-
-    async def _invalidate_cached_states(
-        self,
-        conversation_id: str,
-        kinds: Sequence[str],
-    ) -> None:
-        if self._state_cache is None:
-            return
-        for kind in kinds:
-            with suppress(Exception):
-                await self._state_cache.delete(conversation_id, kind)
-
-    async def _persist_file_state(
-        self,
-        run: AgentRun,
-        cache: FileStateCache,
-        current: ConversationState | None,
-    ) -> ConversationState | None:
-        """Persist one dirty FileState working copy under the active run lease."""
-
-        if not cache.dirty:
-            return current
-        if cache.items():
-            revision = current.revision if current is not None else 0
-            saved = await self._save_state(
-                run.run_id,
-                ConversationState(
-                    conversation_id=run.conversation_id,
-                    kind=FILE_STATE,
-                    revision=revision + 1,
-                    payload=cache.to_payload(),
-                ),
-                expected_revision=revision,
-            )
-            cache.mark_clean()
-            return saved
-        if current is not None:
-            await self._delete_state_for_run(
-                run.run_id,
-                run.conversation_id,
-                FILE_STATE,
-                expected_revision=current.revision,
-            )
-        cache.mark_clean()
-        return None
-
-    async def _persist_skill_state(
-        self,
-        run: AgentRun,
-        payload: dict[str, Any],
-        current: ConversationState | None,
-    ) -> ConversationState:
-        """Persist compact Skill markers under the active run lease."""
-
-        revision = current.revision if current is not None else 0
-        return await self._save_state(
-            run.run_id,
-            ConversationState(
-                conversation_id=run.conversation_id,
-                kind=SKILL_STATE,
-                revision=revision + 1,
-                payload=payload,
-            ),
-            expected_revision=revision,
+        return start_lease_monitor(
+            self._run_lease,
+            run,
+            cancel_requested,
+            lost,
+            owner_task,
+            execution_finished=execution_finished,
+            log=logger,
         )
 
     @staticmethod
@@ -1776,208 +1145,18 @@ class AgentRuntime:
             raise PrincipalMismatchError("Runtime data cannot cross principals.")
 
 
-def _internal_error(log_message: str) -> ExecutionError:
-    """Log one private failure and return its correlated safe projection."""
-
-    error_id = new_uuid4_id()
-    error = sys.exception()
-    logger.error(
-        "%s error_id=%s exception_type=%s exception_chain=%s",
-        log_message,
-        error_id,
-        type(error).__name__ if error is not None else "unknown",
-        _safe_exception_chain(error),
-    )
-    return ExecutionError(
-        code=INTERNAL_AGENT_ERROR_CODE,
-        message=f"{INTERNAL_AGENT_ERROR_MESSAGE} Reference ID: {error_id}.",
-        error_id=error_id,
-    )
-
-
-def _known_execution_error(error: BaseException) -> ExecutionError:
-    """Project one audited Runtime failure without assigning an internal reference ID."""
-
-    if isinstance(error, SafeExecutionError):
-        code = error.code
-        message = error.message
-    elif isinstance(error, ContextCompactionFailedError):
-        code = "context_compaction_failed"
-        message = str(error)
-    elif isinstance(error, ContextLimitExceededError):
-        code = "context_limit_exceeded"
-        message = str(error)
-    elif isinstance(error, SkillCapacityExceededError):
-        code = "skill_capacity_exceeded"
-        message = str(error)
-    elif isinstance(error, ImageCapacityExceededError):
-        code = "image_capacity_exceeded"
-        message = str(error)
-    elif isinstance(error, ModelAuthenticationError):
-        code = "model_authentication_failed"
-        message = "The configured model credentials were rejected."
-    elif isinstance(error, ModelPermissionDeniedError):
-        code = "model_permission_denied"
-        message = "The configured model credentials cannot access the requested model."
-    elif isinstance(error, ModelRateLimitError):
-        code = "model_rate_limited"
-        message = "The model service rate limit was reached. Please try again later."
-    elif isinstance(error, ModelTimeoutError):
-        code = "model_timeout"
-        message = "The model service timed out. Please try again later."
-    elif isinstance(error, ModelUnavailableError):
-        code = "model_unavailable"
-        message = "The model service is temporarily unavailable. Please try again later."
-    elif isinstance(error, ModelRequestRejectedError):
-        code = "model_request_rejected"
-        message = "The model service rejected the request."
-    elif isinstance(error, MessageWriteConflictError):
-        code = "message_write_conflict"
-        message = "A conversation message with the same identifier already exists."
-    else:  # pragma: no cover - guarded by the caller's exception tuple
-        raise TypeError(f"Unsupported known execution error: {type(error).__name__}")
-    return ExecutionError(code=code, message=message)
-
-
-def _model_failure_http_status(error: BaseException) -> int | Literal["none"]:
-    """Inspect chained provider failures without logging request or response contents."""
-
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        status = getattr(current, "status_code", None)
-        if not isinstance(status, int):
-            status = getattr(getattr(current, "response", None), "status_code", None)
-        if isinstance(status, int) and 100 <= status <= 599:
-            return status
-        next_error = current.__cause__
-        if next_error is None and not current.__suppress_context__:
-            next_error = current.__context__
-        current = next_error
-    return "none"
-
-
-def _safe_exception_chain(error: BaseException | None) -> str:
-    """Return exception types and code locations without messages or frame values."""
-
-    if error is None:
-        return "unknown"
-    parts: list[str] = []
-    seen: set[int] = set()
-    current: BaseException | None = error
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        traceback = current.__traceback__
-        if traceback is None:
-            origin = "unknown"
-        else:
-            while traceback.tb_next is not None:
-                traceback = traceback.tb_next
-            frame = traceback.tb_frame
-            module = str(frame.f_globals.get("__name__") or "unknown")
-            origin = f"{module}:{traceback.tb_lineno}:{frame.f_code.co_qualname}"
-        parts.append(f"{type(current).__name__}@{origin}")
-        next_error = current.__cause__
-        if next_error is None and not current.__suppress_context__:
-            next_error = current.__context__
-        current = next_error
-    return " <- ".join(parts)
-
-
-def _model_snapshot(model: ChatModel) -> dict[str, Any]:
-    return {
-        "model_ref": model.model_ref,
-        "provider": model.provider,
-        "model_name": model.model_name,
-        "context_window": model.context_window,
-        "support_vision": model.support_vision,
-    }
-
-
-def _new_meta_message(value: dict[str, Any]) -> NewConversationMessage:
-    raw_role = str(value.get("role") or MessageRole.USER.value)
-    try:
-        role = MessageRole(raw_role)
-    except ValueError:
-        role = MessageRole.USER
-    payload = {key: item for key, item in value.items() if key not in {"role", "content"}}
-    return NewConversationMessage(
-        role=role,
-        kind=MessageKind.META,
-        content=str(value.get("content") or ""),
-        payload=payload,
-    )
-
-
-def _persisted_tool_result(
-    call: ToolCall,
-    result: ToolResult,
-    registry: ToolSet,
-) -> dict[str, Any]:
-    tool = registry.get(call.name)
-    policy = tool.persistence_policy if tool is not None else PersistencePolicy.NONE
-    explicit = result.persistence_payload
-    if policy in {PersistencePolicy.FULL, PersistencePolicy.PROTECTED}:
-        return _dict(to_jsonable_python(result.raw_output_payload()))
-    if explicit is not None:
-        return _dict(to_jsonable_python(explicit))
-    if policy is PersistencePolicy.SUMMARY:
-        return {"omitted": True, "reason": "summary_not_provided"}
-    if policy is PersistencePolicy.REFERENCE:
-        return {"omitted": True, "reason": "reference_not_provided"}
-    return {"omitted": True}
-
-
-def _json(value: object) -> str:
-    return json.dumps(to_jsonable_python(value), ensure_ascii=False, separators=(",", ":"))
-
-
-def _dict(value: object) -> dict[str, Any]:
-    return dict(value) if isinstance(value, dict) else {}
-
-
-def _pending_ask_resolution_payload(
-    reason: Literal["expired", "new_user_input"],
-) -> dict[str, Any]:
-    error = (
-        "Pending ask_user request expired before it was answered."
-        if reason == "expired"
-        else "Pending ask_user request cancelled by new user input."
-    )
-    return {
-        "answers": {},
-        "annotations": {},
-        "metadata": {
-            "status": "skipped",
-            "skipped": True,
-            "reason": reason,
-        },
-        "error": error,
-    }
-
-
-def _valid_pending_ask_state(
-    state: ConversationState | None,
-    run_id: str,
-) -> bool:
-    if state is None or state.payload.get("run_id") != run_id:
-        return False
-    expires_at = state.expires_at
-    return bool(
-        state.payload.get("ask_id")
-        and state.payload.get("tool_call_id")
-        and expires_at is not None
-        and expires_at.utcoffset() is not None
-    )
-
-
-def _invocation_target(value: object) -> InvocationTarget | None:
-    if not isinstance(value, dict):
-        return None
-    return InvocationTarget.model_validate(value)
-
-
-def _has_selected_scene(input_snapshot: dict[str, Any]) -> bool:
-    target = _invocation_target(input_snapshot.get("invocation_target"))
-    return target is not None and target.kind is InvocationTargetKind.SCENE
+__all__ = [
+    "INTERNAL_AGENT_ERROR_CODE",
+    "INTERNAL_AGENT_ERROR_MESSAGE",
+    "PENDING_ASK_CLEANUP_BATCH_SIZE",
+    "AgentRuntime",
+    "AskAnswer",
+    "PreparedAgentTurn",
+    "RuntimeCompactionBoundary",
+    "RuntimeConversationSnapshot",
+    "RuntimeEvent",
+    "TurnBindings",
+    "TurnBindingsFactory",
+    "TurnRequest",
+    "TurnSession",
+]

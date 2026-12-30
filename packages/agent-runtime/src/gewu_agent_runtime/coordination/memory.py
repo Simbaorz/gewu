@@ -15,6 +15,10 @@ class InMemoryRunLease:
         self._lock = asyncio.Lock()
 
     @property
+    def ttl_seconds(self) -> float | None:
+        return None
+
+    @property
     def monitor_interval_seconds(self) -> float | None:
         return None
 

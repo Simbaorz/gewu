@@ -161,6 +161,34 @@ async def test_wait_on_cancel_keeps_caller_attached_until_mutation_finishes() ->
     runner.shutdown()
 
 
+async def test_cpu_wait_on_cancel_retains_caller_until_worker_finishes() -> None:
+    started, proceed, finished = threading.Event(), threading.Event(), threading.Event()
+
+    def operation(value: str, *, suffix: str) -> str:
+        started.set()
+        try:
+            assert proceed.wait(2)
+            return value + suffix
+        finally:
+            finished.set()
+
+    task = asyncio.create_task(
+        run_cpu_task(operation, "image", suffix="-validated", wait_on_cancel=True)
+    )
+    try:
+        assert await asyncio.to_thread(started.wait, 1)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done() and not finished.is_set()
+    finally:
+        proceed.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert finished.is_set()
+
+
 async def test_cpu_and_external_global_lanes_have_independent_capacity() -> None:
     constrained = BlockingTaskSettings(
         cpu=BlockingExecutorSettings(
