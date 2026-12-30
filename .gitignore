@@ -70,3 +70,9 @@ docker/deploy/.git-credentials
 /debug/
 /temp/
 /vfs/
+
+# Local documentation and transient process artifacts
+docs/
+.local-docs/
+design-qa.md
+*-qa.md
